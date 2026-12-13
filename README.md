@@ -21,10 +21,23 @@ The GUI and host code come from legacy gpSP; the emulation core is libretro-gpsp
 
 
 
+## Building
+
+```
+git clone --recursive https://github.com/andymcca/lr-gpsp-nspire
+cd lr-gpsp-nspire
+make
+```
+
+`--recursive` brings the libraries in `deps/`: Bluetooth (nspire-bt and BTstack v1.8.3), USB controllers
+(nspire-usbpad), USB drives (nspire-usbms), USB sound (nspire-usbaudio) and nspire-usbshim. In a clone
+made without it, run `git submodule update --init`. Needs the Ndless toolchain (`nspire-gcc` on PATH).
+The program is `gpsp.tns`; install it on the calculator as `_gpSP.tns`. `tests/gate.sh` runs the tests.
+
 ## Licences
 
 - gpSP and this port: the GNU General Public License, version 2 (`libretro-gpsp/COPYING`).
-- Bluetooth: a build with Bluetooth (the default when `../nspire-bt` and `../btstack` are there, and the
+- Bluetooth: a build with Bluetooth (the default, from `deps/`, and the
   released program) contains BTstack, copyright BlueKitchen GmbH, under BTstack's own licence, reproduced
   in `docs/licences/BTSTACK-LICENSE.txt`. That licence allows personal, non-commercial use only; a
   build with `BT=0` contains none of it.
