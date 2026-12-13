@@ -100,7 +100,10 @@ CORE_CXX_OBJS := cpu.o
 # with no pads.
 # The original sibling is frozen for archived gpSP builds whose shutdown
 # code predates API 5. Prefer the tested current driver worktree when present.
-USBPAD_DIR ?= $(if $(wildcard ../nspire-usbpad-pad/usbpad.h),../nspire-usbpad-pad,../nspire-usbpad)
+# The libraries come as submodules in deps/ (git clone --recursive, or
+# git submodule update --init); a sibling folder (../nspire-usbpad and so on)
+# is used when deps/ has none.
+USBPAD_DIR ?= $(if $(wildcard deps/nspire-usbpad/usbpad.h),deps/nspire-usbpad,$(if $(wildcard ../nspire-usbpad-pad/usbpad.h),../nspire-usbpad-pad,../nspire-usbpad))
 USBPAD     ?= $(if $(wildcard $(USBPAD_DIR)/usbpad.h),1,0)
 ifeq ($(USBPAD),1)
   USBPAD_LIB := usbpad_gpsp.o
@@ -123,9 +126,9 @@ else
   $(info gpSP: built without USB gamepads (no $(USBPAD_DIR)/usbpad.h))
 endif
 
-USBMS_DIR ?= ../nspire-usbms
+USBMS_DIR ?= $(if $(wildcard deps/nspire-usbms/usbms.h),deps/nspire-usbms,../nspire-usbms)
 USBMS ?= $(if $(wildcard $(USBMS_DIR)/usbms.h),1,0)
-USBSHIM ?= ../nspire-usbshim
+USBSHIM ?= $(if $(wildcard deps/nspire-usbshim/usbshim.h),deps/nspire-usbshim,../nspire-usbshim)
 ifeq ($(USBMS),1)
   ifeq ($(filter clean,$(MAKECMDGOALS)),)
     ifeq ($(shell grep -l USBMS_PORT_OWNERSHIP_API $(USBMS_DIR)/usbms.h 2>/dev/null),)
@@ -145,7 +148,8 @@ endif
 # --gc-sections keeps what gpSP calls. It links no nspire-usbshim of its own
 # (gpSP's one copy: usbpad_all.o or drive_shim.o). BT=0 (or no
 # ../nspire-bt): no Bluetooth, -DNSPIRE_NO_BT.
-BT_DIR ?= ../nspire-bt
+BT_DIR ?= $(if $(wildcard deps/nspire-bt/include/nspire_bt.h),deps/nspire-bt,../nspire-bt)
+BTSTACK_DIR ?= $(if $(wildcard deps/btstack/src/btstack.h),deps/btstack,$(BT_DIR)/../btstack)
 BT ?= $(if $(wildcard $(BT_DIR)/include/nspire_bt.h),1,0)
 # The library's options (nspire-bt profiles.mk; the size of each in gpsp.tns:
 # docs/bluetooth.txt): BT_LE=full (the default since r19-bt: LE controllers
@@ -164,7 +168,7 @@ ifeq ($(BT),1)
 else
   BT_LIB :=
   BT_FLAGS := -DNSPIRE_NO_BT
-  $(info gpSP: built without Bluetooth (no $(BT_DIR)/include/nspire_bt.h))
+  $(info gpSP: built without Bluetooth (no $(BT_DIR)/include/nspire_bt.h; git submodule update --init))
 endif
 
 # USB Audio Class 1 output; the core keeps its silent timing path when no
@@ -176,7 +180,7 @@ endif
 # speed18: 4 of 14, the same 56 descriptors, 71 completions a second for 125,
 # 42 ms ahead after the OS ran; UA_START_ONE: the driver's start queues the
 # first alone, so its queue's clock is exact; nspire_audio.c).
-USB_AUDIO_DIR ?= $(if $(wildcard ../nspire-usbaudio-gpsp/src/ua_os.h),../nspire-usbaudio-gpsp,../nspire-usbaudio)
+USB_AUDIO_DIR ?= $(if $(wildcard deps/nspire-usbaudio/src/ua_os.h),deps/nspire-usbaudio,$(if $(wildcard ../nspire-usbaudio-gpsp/src/ua_os.h),../nspire-usbaudio-gpsp,../nspire-usbaudio))
 USB_AUDIO ?= $(if $(wildcard $(USB_AUDIO_DIR)/src/ua_os.h),1,0)
 GPSP_UA_NX ?= 4
 GPSP_UA_NF ?= 14
@@ -320,7 +324,7 @@ nspire_link.o nspire_padlog.o nspire_bt_glue.o nspire_ui_screens.o: nspire_build
 # gpSP's shim and pad headers.
 ifeq ($(BT),1)
 $(BT_LIB): FORCE
-	$(MAKE) -C $(BT_DIR) lib $(BT_OPTS) USBSHIM=$(abspath $(USBSHIM)) USBPAD_DIR=$(abspath $(USBPAD_DIR))
+	$(MAKE) -C $(BT_DIR) lib $(BT_OPTS) BTSTACK=$(abspath $(BTSTACK_DIR)) USBSHIM=$(abspath $(USBSHIM)) USBPAD_DIR=$(abspath $(USBPAD_DIR))
 endif
 
 # Its own Makefile says when the library is out of date (nothing to do,

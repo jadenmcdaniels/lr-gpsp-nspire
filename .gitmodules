@@ -1,0 +1,18 @@
+[submodule "deps/nspire-bt"]
+	path = deps/nspire-bt
+	url = https://github.com/jadenmcdaniels/nspire-bt.git
+[submodule "deps/nspire-usbpad"]
+	path = deps/nspire-usbpad
+	url = https://github.com/jadenmcdaniels/nspire-usbpad.git
+[submodule "deps/nspire-usbms"]
+	path = deps/nspire-usbms
+	url = https://github.com/jadenmcdaniels/nspire-usbms.git
+[submodule "deps/nspire-usbshim"]
+	path = deps/nspire-usbshim
+	url = https://github.com/jadenmcdaniels/nspire-usbshim.git
+[submodule "deps/nspire-usbaudio"]
+	path = deps/nspire-usbaudio
+	url = https://github.com/jadenmcdaniels/nspire-usbaudio.git
+[submodule "deps/btstack"]
+	path = deps/btstack
+	url = https://github.com/bluekitchen/btstack.git
