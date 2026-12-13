@@ -16,6 +16,11 @@ void nspire_video_mix_reset(void) {}
 void nspire_fps_overlay_reset(void) {}
 void nspire_backup_mark_dirty(void) {}
 u32 nspire_ticks(void) { return 0; }
+void nspire_os_watch_line(void) {}   /* (nspire_frameskip.c: a pad's OS tick; nothing is watched here) */
+#include "nspire_os.h"
+static const uint32_t os_watch_never;   /* (nspire_lines.c's inline check: never near) */
+struct nspire_os_watch nspire_os_watch_at = { &os_watch_never, 0 };
+void states_timing_note(const char *fmt, ...) { (void)fmt; }
 u32 nspire_render_ticks;
 u32 nspire_perf_on;
 

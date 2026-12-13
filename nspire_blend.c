@@ -117,12 +117,31 @@ static const u16 *mix_lines(const u16 *src, const u16 *prev, u32 n)
 
 /* ---- scaled/blended 3:2 ---- */
 
-/* The 320x213 picture is at landscape lines 12-224, and 225-227 are black:
- * a group of 4 picture lines then starts at a multiple of 4 positions in
- * each LCD line, so a column's 4 pixels are two aligned words. (gpSP had it
- * one line lower; the text bands are lines 0-11 and 228-239.) */
-#define ASPECT_TOP 12
+/* The 320x213 picture is at landscape lines 14-226, with line 13 black.
+ * In a portrait LCD line (240 pixels, landscape line y at position 239 - y)
+ * group g's 4 lines start at position 222 - 4g: 2 mod 4, an even position,
+ * so a column's 4 pixels are two word-aligned words (byte offset 444 - 8g:
+ * STM safe on the ARM926). Half of those 2-word stores cross a 16-byte
+ * line (F4: its cost on the CX II's uncached buffers is unmeasured;
+ * compare "out" ms in gpsp_perf.txt with R9F's 3.9). ASPECT_TOP 13 would
+ * give odd positions (unaligned), so 14 is the only aligned choice under a
+ * 13-line band. The text
+ * bands (nspire_video_present.c, OSD_BAND_H) are lines 0-12 and 227-239 and
+ * are drawn only when their text changes, so the picture must never write
+ * them nor they the picture: at lines 12-224 (until 2026-11-11) the top
+ * band's last line covered the picture's first one in each frame that drew
+ * the band (the CX II's top row flashed black), and the black under the
+ * picture covered the bottom band's first line. */
+#define ASPECT_TOP 14
 
+/* On the calculator (and its ARM tests) the groups are blend_portrait.S's
+ * nspire_p_groups: the same math in hand-written ARM (GCC spilled registers
+ * here: 13 instructions an LCD pixel). The C below is what the PC tests run
+ * and what the assembly follows. */
+#if defined(__arm__)
+void nspire_p_groups(u16 *dst, const u16 *src, const u16 *prev_or_null);
+void nspire_p_groups_n(u16 *dst_group, const u16 *src_group, const u16 *prev_group_or_null, u32 n);
+#else
 /* A source pixel of a word of two (the lower address in the low half),
  * unpacked. */
 static inline u32 unpack_lo(u32 w)
@@ -197,58 +216,95 @@ static inline __attribute__((always_inline)) void aspect_group(u16 *dst, const u
 #undef ROW
 }
 
-/* The last source line (blended across only) at landscape line 224, and
- * black at 225-227: positions 12-15 of each LCD line. */
+static void aspect_groups_mixed(u16 *dst, const u16 *src, const u16 *prev, u32 first, u32 n)
+{
+  u32 group;
+  for (group = first; group < first + n; group++)
+    aspect_group(dst, src + group * 3 * SRC_W, prev + group * 3 * SRC_W,
+                 DST_W - 1 - (ASPECT_TOP + group * 4 + 3), 1);
+}
+
+static void aspect_groups(u16 *dst, const u16 *src, u32 first, u32 n)
+{
+  u32 group;
+  for (group = first; group < first + n; group++)
+    aspect_group(dst, src + group * 3 * SRC_W, src, DST_W - 1 - (ASPECT_TOP + group * 4 + 3), 0);
+}
+#endif
+
+/* src's lines 3 first to 3 (first + n) - 1 (with prev: blended with it):
+ * groups first to first + n - 1 of the turned buffer dst, landscape lines
+ * 14 + 4 first on (the 53 groups: 14-225). */
+void nspire_blend_aspect_groups(u16 *dst, const u16 *src, const u16 *prev, u32 first, u32 n)
+{
+#if defined(__arm__)
+  nspire_p_groups_n((u16 *)((u8 *)dst + 444 - 8 * first), src + first * 3 * SRC_W,
+                    prev ? prev + first * 3 * SRC_W : NULL, n);
+#else
+  if (prev)
+    aspect_groups_mixed(dst, src, prev, first, n);
+  else
+    aspect_groups(dst, src, first, n);
+#endif
+}
+
+/* A pixel unpacked -> 5:6:5 */
+static inline u16 pack_one(u32 p)
+{
+  return (u16)(p | (p >> 16));
+}
+
+/* The last source line (blended across only) at landscape line 226
+ * (position 13 of each LCD line), and line 13 above the picture black
+ * (position 226): a halfword each, so neither band's line is touched. */
 static void aspect_last_line(u16 *dst, const u16 *s)
 {
-  u32 *d = (u32 *)(dst + DST_W - 1 - (ASPECT_TOP + 215));
+  const u32 last = DST_W - 1 - (ASPECT_TOP + 212), gap = DST_W - 1 - (ASPECT_TOP - 1);
+  u16 *line = dst;
   u32 x;
 
   for (x = 0; x < GBA_SCREEN_WIDTH; x += 3, s += 3)
   {
     u32 a = unpack(s[0]), b = unpack(s[1]), c = unpack(s[2]);
-    store_2_words(d, 0, pack_pair(0, a));
-    d += DST_W / 2;
-    store_2_words(d, 0, pack_pair(0, blend_3_5(a, b)));
-    d += DST_W / 2;
-    store_2_words(d, 0, pack_pair(0, blend_3_5(c, b)));
-    d += DST_W / 2;
-    store_2_words(d, 0, pack_pair(0, c));
-    d += DST_W / 2;
+    line[last] = pack_one(a);
+    line[gap] = 0;
+    line += DST_W;
+    line[last] = pack_one(blend_3_5(a, b));
+    line[gap] = 0;
+    line += DST_W;
+    line[last] = pack_one(blend_3_5(c, b));
+    line[gap] = 0;
+    line += DST_W;
+    line[last] = pack_one(c);
+    line[gap] = 0;
+    line += DST_W;
   }
 }
 
-static void aspect_groups_mixed(u16 *dst, const u16 *src, const u16 *prev)
-{
-  u32 group;
-  for (group = 0; group < GBA_SCREEN_HEIGHT / 3; group++)
-    aspect_group(dst, src + group * 3 * SRC_W, prev + group * 3 * SRC_W,
-                 DST_W - 1 - (ASPECT_TOP + group * 4 + 3), 1);
-}
-
-static void aspect_groups(u16 *dst, const u16 *src)
-{
-  u32 group;
-  for (group = 0; group < GBA_SCREEN_HEIGHT / 3; group++)
-    aspect_group(dst, src + group * 3 * SRC_W, src, DST_W - 1 - (ASPECT_TOP + group * 4 + 3), 0);
-}
-
 /* The scaled/blended 3:2 picture of src (240x160, GBA_SCREEN_PITCH pixels a
- * line), turned into dst at landscape lines 12-224 (225-227 black). With
+ * line), turned into dst at landscape lines 14-226 (13 black). With
  * prev (the previous frame, only read), frames are blended with it, in the
  * same pass: the source is read once and nothing but the picture is
  * written. */
 void nspire_blend_turn_aspect(u16 *dst, const u16 *src, const u16 *prev)
 {
-  const u16 *last = src + (GBA_SCREEN_HEIGHT - 1) * SRC_W;
+  /* The groups read src and prev a word at a time and store with STM, as
+   * the C version did: all three are word aligned (malloc'd frames, the
+   * screen buffers), or the calculator stops. */
+#if defined(__arm__)
+  nspire_p_groups(dst, src, prev);
+#else
+  nspire_blend_aspect_groups(dst, src, prev, 0, GBA_SCREEN_HEIGHT / 3);
+#endif
+  nspire_blend_aspect_last(dst, src, prev);
+}
 
+/* nspire_blend_turn_aspect's last source line, and line 13. */
+void nspire_blend_aspect_last(u16 *dst, const u16 *src, const u16 *prev)
+{
+  const u16 *last = src + (GBA_SCREEN_HEIGHT - 1) * SRC_W;
   if (prev)
-  {
-    aspect_groups_mixed(dst, src, prev);
     last = mix_lines(last, prev + (GBA_SCREEN_HEIGHT - 1) * SRC_W, 1);
-  }
-  else
-    aspect_groups(dst, src);
   aspect_last_line(dst, last);
 }
 
@@ -299,5 +355,155 @@ void nspire_blend_turn_full(u16 *dst, const u16 *src, const u16 *prev)
     if (prev)
       s = mix_lines(s, prev + group * 4 * SRC_W, 4);
     full_group(dst, s, DST_W - 1 - (group * 6 + 5));
+  }
+}
+
+/* ---- scaled/blended 3:2 on a landscape LCD (an older CX) ---- */
+
+/* The same picture as notaz's upscale_aspect (nspire/upscale_aspect.s) made
+ * of the frame copied into 5:5:5 BGR (and before that blended with the
+ * previous one), as gpSP drew it: three passes over memory (mixing, the copy,
+ * the scaler), 17 ms a frame on a CX by the PC estimate. Here it is one, from
+ * the core's 5:6:5 straight into the LCD's 5:5:5 BGR, pixel for pixel the
+ * same (blend_test): green's sixth bit is dropped before any blending, as
+ * the copy did. Unpacked as notaz's: 000000gg ggg00000 0bbbbb00 000rrrrr. */
+#define L_MASK 0x03E07C1Fu
+#define L_ONES 0x00200401u
+#define L_W 320   /* pixels per LCD line */
+#define L_TOP 13  /* the picture's first line (lines 13-225) */
+
+static inline u32 l_unpack(u32 p)   /* p: one core pixel (5:6:5, red on top) */
+{
+  return ((p >> 11) & 0x1Fu) | ((p & 0x1Fu) << 10) | ((p << 15) & 0x03E00000u);
+}
+
+static inline u32 l_3_5(u32 a, u32 b)
+{
+  return ((a + (a << 1) + b + (b << 2) + (L_ONES << 2)) >> 3) & L_MASK;
+}
+
+static inline u32 l_14_7_7_4(u32 c, u32 h, u32 v, u32 d)
+{
+  u32 s = (c << 1) + h + v;
+  return (((s << 3) - s + (d << 2) + (L_ONES << 4)) >> 5) & L_MASK;
+}
+
+/* On the calculator (and its ARM tests) the groups are blend_landscape.S's
+ * nspire_l_groups: the same math in hand-written ARM (GCC spilled registers
+ * here: 16 instructions an LCD pixel). The C below is what the PC tests run
+ * and what the assembly follows. */
+#if defined(__arm__)
+void nspire_l_groups(u32 *dst_line13, const u16 *src, const u16 *prev_or_null);
+void nspire_l_groups_n(u32 *dst_group, const u16 *src_group, const u16 *prev_group_or_null, u32 n);
+#else
+/* A 3x3 block (pNM: row N, column M, unpacked) -> 4 lines of 4 pixels, two
+ * words a line at d. */
+static inline __attribute__((always_inline)) void l_block(u32 *d, u32 p00, u32 p01, u32 p02,
+                                                           u32 p10, u32 p11, u32 p12,
+                                                           u32 p20, u32 p21, u32 p22)
+{
+  store_2_words(d, pack_pair(p00, l_3_5(p00, p01)), pack_pair(l_3_5(p02, p01), p02));
+  d += L_W / 2;
+  store_2_words(d, pack_pair(l_3_5(p00, p10), l_14_7_7_4(p11, p01, p10, p00)),
+                pack_pair(l_14_7_7_4(p11, p12, p01, p02), l_3_5(p02, p12)));
+  d += L_W / 2;
+  store_2_words(d, pack_pair(l_3_5(p20, p10), l_14_7_7_4(p11, p21, p10, p20)),
+                pack_pair(l_14_7_7_4(p11, p12, p21, p22), l_3_5(p22, p12)));
+  d += L_W / 2;
+  store_2_words(d, pack_pair(p20, l_3_5(p20, p21)), pack_pair(l_3_5(p22, p21), p22));
+}
+
+static inline __attribute__((always_inline)) void l_group(u32 *d, const u16 *s, const u16 *p, int mix)
+{
+  const u32 *r = (const u32 *)s, *q = (const u32 *)p;
+  u32 x;
+
+#define ROW(n) (SRC_W / 2 * (n))
+  for (x = 0; x < GBA_SCREEN_WIDTH; x += 6, r += 3, q += 3, d += 4)
+  {
+    u32 w00 = r[0], w01 = r[1], w02 = r[2];
+    u32 w10 = r[ROW(1)], w11 = r[ROW(1) + 1], w12 = r[ROW(1) + 2];
+    u32 w20 = r[ROW(2)], w21 = r[ROW(2) + 1], w22 = r[ROW(2) + 2];
+    if (mix)
+    {
+      w00 = average_up(w00, q[0]);
+      w01 = average_up(w01, q[1]);
+      w02 = average_up(w02, q[2]);
+      w10 = average_up(w10, q[ROW(1)]);
+      w11 = average_up(w11, q[ROW(1) + 1]);
+      w12 = average_up(w12, q[ROW(1) + 2]);
+      w20 = average_up(w20, q[ROW(2)]);
+      w21 = average_up(w21, q[ROW(2) + 1]);
+      w22 = average_up(w22, q[ROW(2) + 2]);
+    }
+    l_block(d, l_unpack(w00), l_unpack(w00 >> 16), l_unpack(w01),
+            l_unpack(w10), l_unpack(w10 >> 16), l_unpack(w11),
+            l_unpack(w20), l_unpack(w20 >> 16), l_unpack(w21));
+    l_block(d + 2, l_unpack(w01 >> 16), l_unpack(w02), l_unpack(w02 >> 16),
+            l_unpack(w11 >> 16), l_unpack(w12), l_unpack(w12 >> 16),
+            l_unpack(w21 >> 16), l_unpack(w22), l_unpack(w22 >> 16));
+  }
+#undef ROW
+}
+
+static void l_groups_mixed(u16 *dst, const u16 *src, const u16 *prev, u32 first, u32 n)
+{
+  u32 group;
+  for (group = first; group < first + n; group++)
+    l_group((u32 *)(dst + (L_TOP + group * 4) * L_W), src + group * 3 * SRC_W, prev + group * 3 * SRC_W, 1);
+}
+
+static void l_groups(u16 *dst, const u16 *src, u32 first, u32 n)
+{
+  u32 group;
+  for (group = first; group < first + n; group++)
+    l_group((u32 *)(dst + (L_TOP + group * 4) * L_W), src + group * 3 * SRC_W, src, 0);
+}
+#endif
+
+/* Groups first to first + n - 1 of the landscape 3:2 picture (source lines
+ * 3 first on, with prev blended with them) -> LCD lines 13 + 4 first on. */
+void nspire_blend_landscape_groups(u16 *dst, const u16 *src, const u16 *prev, u32 first, u32 n)
+{
+#if defined(__arm__)
+  nspire_l_groups_n((u32 *)(dst + (L_TOP + first * 4) * L_W), src + first * 3 * SRC_W,
+                    prev ? prev + first * 3 * SRC_W : NULL, n);
+#else
+  if (prev)
+    l_groups_mixed(dst, src, prev, first, n);
+  else
+    l_groups(dst, src, first, n);
+#endif
+}
+
+/* The scaled/blended 3:2 picture of src (with prev: blended with it, only
+ * read) into a landscape screen buffer's lines 13-225, in its 5:5:5 BGR. */
+void nspire_blend_aspect_landscape(u16 *dst, const u16 *src, const u16 *prev)
+{
+  /* The groups read src and prev a word at a time and store with STM, as
+   * the C version did: all three are word aligned (malloc'd frames, the
+   * screen buffers), or the calculator stops. */
+#if defined(__arm__)
+  nspire_l_groups((u32 *)(dst + L_TOP * L_W), src, prev);
+#else
+  nspire_blend_landscape_groups(dst, src, prev, 0, GBA_SCREEN_HEIGHT / 3);
+#endif
+  nspire_blend_landscape_last(dst, src, prev);
+}
+
+/* nspire_blend_aspect_landscape's last source line, blended across only. */
+void nspire_blend_landscape_last(u16 *dst, const u16 *src, const u16 *prev)
+{
+  const u16 *last = src + (GBA_SCREEN_HEIGHT - 1) * SRC_W;
+  u32 *d = (u32 *)(dst + (L_TOP + GBA_SCREEN_HEIGHT / 3 * 4) * L_W);
+  u32 x;
+
+  if (prev)
+    last = mix_lines(last, prev + (GBA_SCREEN_HEIGHT - 1) * SRC_W, 1);
+  /* The last source line, blended across only. */
+  for (x = 0; x < GBA_SCREEN_WIDTH; x += 3, last += 3, d += 2)
+  {
+    u32 a = l_unpack(last[0]), b = l_unpack(last[1]), c = l_unpack(last[2]);
+    store_2_words(d, pack_pair(a, l_3_5(a, b)), pack_pair(l_3_5(c, b), c));
   }
 }

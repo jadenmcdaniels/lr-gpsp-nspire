@@ -1,9 +1,10 @@
-/* The ROM manager (main menu > ROM manager), next to the save manager: the
+/* The games manager (Settings > More > Games: Manage; "ROM manager" in the code), next to the save manager: the
  * games in the folder of the game that's running (without one, the file
- * list's folder), their sizes, zipped or not. enter marks games (A: all); C
- * compresses the marked ones, or else the one picked, into .zip files, U
- * uncompresses them back into .gba files (nspire_rom_convert.h). Saves keep
- * working either way. The game that's running can be done too when its
+ * list's folder), their sizes, compressed or not. enter marks games (A:
+ * all); C compresses the marked ones, or else the one picked, into .gbz
+ * files (what gpSP reads with the least memory: a zip is unpacked whole),
+ * U uncompresses them back into .gba files (nspire_rom_convert.h). Saves
+ * keep working either way. The game that's running can be done too when its
  * whole ROM is in memory (else it still reads pieces of its file). */
 
 #include "common.h"
@@ -16,6 +17,7 @@
 #include "nspire_rom_convert.h"
 #include "nspire_states.h"
 #include "nspire_ui_screens.h"
+#include "nspire_dialog.h"
 
 #include <dirent.h>
 #include <stddef.h>
@@ -26,7 +28,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define ROWS UI_LIST_ROWS
+#define ROWS UI_MANAGER_ROWS
 #define MAX_ROMS 256
 
 struct rom_entry
@@ -39,7 +41,7 @@ struct rom_entry
 static struct rom_entry *roms;
 static unsigned char marked[MAX_ROMS];
 static int rom_count, selected, top;
-static char folder[512], status[100];
+static char folder[512], status[128];
 static int last_percent;
 static int working_percent = -1;   /* a game being done, or -1 */
 
@@ -57,6 +59,31 @@ static void rom_path(const char *name, char *path, size_t size)
 {
   size_t len = strlen(folder);
   snprintf(path, size, "%s%s%s", folder, len && folder[len - 1] == '/' ? "" : "/", name);
+}
+
+/* A reset or a flat battery in the middle of a conversion leaves its
+ * "<name>.gbz.tns.tmp" or ".gba.tns.tmp" (up to 32 MB, hidden from every
+ * list). No conversion runs when the manager opens: they go (ZIP-5). The
+ * state and save code's own .tmp files are theirs, and stay. */
+static void remove_leftovers(void)
+{
+  static const char *const tails[] = { ".gbz.tns.tmp", ".gba.tns.tmp" };
+  struct dirent *entry;
+  DIR *dir = opendir(folder);
+  char path[800];
+
+  while (dir && (entry = readdir(dir)) != NULL)
+  {
+    size_t len = strlen(entry->d_name), i;
+    for (i = 0; i < 2; i++)
+      if (len > 12 && !strcasecmp(entry->d_name + len - 12, tails[i]))
+      {
+        rom_path(entry->d_name, path, sizeof(path));
+        remove(path);
+      }
+  }
+  if (dir)
+    closedir(dir);
 }
 
 /* The folder's games, in the file list's order. */
@@ -129,7 +156,7 @@ static const char *kind_text(int kind)
 
 /* The picked game's newest state's picture and how many states it has,
  * looked up once it has stayed picked for a sixth of a second. */
-static u16 picture[120 * 80];
+static u16 picture[UI_TILE_W * UI_TILE_H];
 static char picture_for[256];
 static int picture_has, picture_states;
 static int waiting = -1;
@@ -139,7 +166,7 @@ static int look_up(int i)
 {
   static u16 big[STATE_PIC_W * STATE_PIC_H];
   char path[800];
-  int newest;
+  int newest, states, has;
 
   if (!strcmp(picture_for, roms[i].name))
     return 1;
@@ -149,26 +176,38 @@ static int look_up(int i)
     picked_at = nspire_ticks();
     return 0;
   }
-  if (nspire_ticks() - picked_at < NSPIRE_TICK_HZ / 6)
-    return 0;
   rom_path(roms[i].name, path, sizeof(path));
-  picture_has = states_peek(path, &picture_states, &newest, big);
+  /* one looked up before at once; files read once the line has rested */
+  has = states_peek_soon(path, &states, &newest, big, NULL, nspire_ticks() - picked_at >= NSPIRE_TICK_HZ / 6);
+  if (has < 0)
+    return 0;
+  picture_has = has;
+  picture_states = states;
   if (picture_has)
-    ui_scale(picture, 120, 80, big, STATE_PIC_W, STATE_PIC_H, STATE_PIC_W);
+    ui_scale(picture, UI_TILE_W, UI_TILE_H, big, STATE_PIC_W, STATE_PIC_H, STATE_PIC_W);
   snprintf(picture_for, sizeof(picture_for), "%s", roms[i].name);
   return 1;
 }
 
+static int scroll_for = -1;   /* the picked line whose name scrolls, and since when */
+static u32 scroll_at;
+
 static void draw(void)
 {
-  static const char *const actions[] = { "C", "Make it a .zip", "U", "Make it a .gba", NULL };
+  static const char *const actions[] = { "C", "Make it a .gbz", "U", "Make it a .gba", NULL };
   static struct ui_manager_view v;
   char bytes[24], tags[96];
   long total = 0;
   int i, row, marked_n = marked_count();
 
   memset(&v, 0, sizeof(v));
-  v.title = "ROM manager";
+  v.title = "Settings/More/Games";
+  if (selected != scroll_for)
+  {
+    scroll_for = selected;
+    scroll_at = nspire_ticks();
+  }
+  v.picked_ms = (unsigned)((u64)(nspire_ticks() - scroll_at) * 1000 / NSPIRE_TICK_HZ);   /* u64: 32 bits are 131 s of ticks * 1000 */
   v.name = "roms";
   for (i = 0; i < rom_count; i++)
     total += roms[i].bytes;
@@ -194,7 +233,6 @@ static void draw(void)
         sum += roms[i].bytes;
     v.pic_empty = "";
     snprintf(v.head, sizeof(v.head), "%d marked", marked_n);
-    snprintf(v.fact_names[0], sizeof(v.fact_names[0]), "Size");
     size_text(sum, v.facts[0], sizeof(v.facts[0]));
   }
   else if (rom_count)
@@ -204,13 +242,11 @@ static void draw(void)
     v.picture = ready && picture_has ? picture : NULL;
     v.pic_empty = ready ? "No saved state" : "";
     ui_game_title(r->name, v.head, sizeof(v.head), tags, sizeof(tags));
-    snprintf(v.fact_names[0], sizeof(v.fact_names[0]), "File");
     size_text(r->bytes, bytes, sizeof(bytes));
-    snprintf(v.facts[0], sizeof(v.facts[0]), "%s " UI_DOT " %s", kind_text(r->kind), bytes);
+    snprintf(v.facts[0], sizeof(v.facts[0]), "%s %s", kind_text(r->kind), bytes);   /* "GBA 1 KB . 5 saves": 18 fit the panel */
     if (ready)
     {
-      snprintf(v.fact_names[1], sizeof(v.fact_names[1]), "States");
-      snprintf(v.facts[1], sizeof(v.facts[1]), "%d", picture_states);
+      snprintf(v.facts[1], sizeof(v.facts[1]), "%d %s", picture_states, picture_states == 1 ? "save" : "saves");
     }
   }
   v.actions = actions;
@@ -225,22 +261,23 @@ static const char *working_verb;
 static int working_number, working_count;
 static char working_name[40];
 
-static void progress(unsigned long done, unsigned long total)
+static int progress(unsigned long done, unsigned long total)
 {
   int percent = total ? (int)((unsigned long long)done * 100 / total) : 0;
   if (percent == last_percent)
-    return;
+    return 0;
   last_percent = percent;
   snprintf(status, sizeof(status), "%s %d/%d: %s %d%%", working_verb, working_number, working_count,
            working_name, percent);
   working_percent = percent;
   draw();
+  return 0;
 }
 
 static void act(int compress)
 {
   static char names[MAX_ROMS][256];
-  int targets = marked_count(), count = 0, done = 0, skipped = 0, failed = 0, i;
+  int targets = marked_count(), count = 0, done = 0, skipped = 0, failed = 0, kept_zips = 0, i;
   long before = 0, after = 0;
   const char *first_why = NULL;
   char was[24], now[24], keep[256];
@@ -255,7 +292,7 @@ static void act(int compress)
   {
     if (targets ? !marked[i] : i != selected)
       continue;
-    if (compress ? roms[i].kind == ROM_ZIP : roms[i].kind == ROM_PLAIN)
+    if (compress ? roms[i].kind == ROM_GBZ : roms[i].kind == ROM_PLAIN)
       skipped++;
     else
       snprintf(names[count++], sizeof(names[0]), "%s", roms[i].name);
@@ -264,7 +301,7 @@ static void act(int compress)
   {
     snprintf(status, sizeof(status), compress ? "Nothing to compress: %s already."
                                               : "Nothing to uncompress: %s already.",
-             skipped == 1 ? (compress ? "it's a zip" : "it's a .gba") : (compress ? "they're zips" : "they're .gba"));
+             skipped == 1 ? (compress ? "it's a .gbz" : "it's a .gba") : (compress ? "they're .gbz" : "they're .gba"));
     return;
   }
 
@@ -298,6 +335,7 @@ static void act(int compress)
                      : rom_uncompress(path, new_path, sizeof(new_path), progress);
       if (!why)
       {
+        kept_zips += rom_convert_kept_original;
         before += bytes;
         after += stat(new_path, &st) == 0 ? (long)st.st_size : 0;
         new_name = strrchr(new_path, '/') ? strrchr(new_path, '/') + 1 : new_path;
@@ -308,6 +346,7 @@ static void act(int compress)
         {
           snprintf(gamepak_filename, sizeof(gamepak_filename), "%s", new_path);
           states_open_game(gamepak_filename);
+          nspire_backup_renamed();
         }
       }
     }
@@ -333,13 +372,27 @@ static void act(int compress)
     snprintf(status, sizeof(status), "%s %d; %d not: %s", compress ? "Compressed" : "Uncompressed", done,
              failed, first_why);
   else
-    snprintf(status, sizeof(status), "%s %d: %s before, %s now.", compress ? "Compressed" : "Uncompressed",
-             done, was, now);
+    snprintf(status, sizeof(status), "%s %d: %s before, %s now.%s", compress ? "Compressed" : "Uncompressed",
+             done, was, now, kept_zips ? " The zip stays: more in it." : "");
 }
+
+/* C, U and A act on the ROMs: the keys bound to A and B (Enter and Esc
+ * in menus) leave these alone here. */
+static const unsigned char own_keys[] = { KEY_C, KEY_U, KEY_A, 0 };
 
 void nspire_rom_manager(void)
 {
   const char *slash;
+
+  if (!strncmp(gamepak_filename, "usb:/", 5))
+  {
+    struct ui_dialog_view d = {0};
+    d.title = "USB game";
+    d.text = "USB games are read-only. Copy the game to the calculator to compress or change it.";
+    d.first = "Back";
+    nspire_ask(&d, NULL, NULL);
+    return;
+  }
 
   roms = (struct rom_entry *)malloc(sizeof(*roms) * MAX_ROMS);
   if (!roms)
@@ -364,8 +417,11 @@ void nspire_rom_manager(void)
   status[0] = 0;
   picture_for[0] = 0;
   waiting = -1;
+  scroll_for = -1;
+  remove_leftovers();
   refresh();
   keys_wait_release();
+  nspire_gui_own_keys = own_keys;
   for (;;)
   {
     gui_action_type action;
@@ -403,6 +459,7 @@ void nspire_rom_manager(void)
       status[0] = 0;
     }
   }
+  nspire_gui_own_keys = NULL;
   keys_wait_release();
   free(roms);
   roms = NULL;

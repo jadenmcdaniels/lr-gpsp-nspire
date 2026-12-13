@@ -7,6 +7,7 @@
 
 #include "nspire_game_list.h"
 #include "nspire_paths.h"
+#include "nspire_states.h"
 
 static int compare_names(const void *a, const void *b)
 {
@@ -45,6 +46,39 @@ static void order_path(char *path, size_t size, const char *dir)
   nspire_order_file(path, size, dir);
 }
 
+/* UI-3: the order is written to "<file>.tmp" and takes its name when whole
+ * (nspire_tmp_take_place, as the saves do). A leftover .tmp alone is whole
+ * when it ends in a newline: every line is written with one. */
+static int order_tmp_whole(const char *tmp)
+{
+  FILE *f = fopen(tmp, "rb");
+  int last = -1;
+
+  if (!f)
+    return 0;
+  if (fseek(f, -1, SEEK_END) == 0)
+    last = fgetc(f);
+  fclose(f);
+  return last == '\n';
+}
+
+/* Writes text as the order file, whole or not at all. */
+static int write_order_file(const char *path, const char *text, size_t len)
+{
+  char tmp[1110];
+  FILE *f;
+  int ok;
+
+  snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+  f = fopen(tmp, "wb");
+  if (!f)
+    return 0;
+  ok = fwrite(text, 1, len, f) == len;
+  if (fclose(f) != 0)
+    ok = 0;
+  return nspire_tmp_take_place(tmp, path, ok);
+}
+
 int game_list_apply_order(char **names, unsigned count, const char *dir)
 {
   char path[1100], line[512];
@@ -52,6 +86,7 @@ int game_list_apply_order(char **names, unsigned count, const char *dir)
   FILE *f;
 
   order_path(path, sizeof(path), dir);
+  nspire_tmp_recover(path, order_tmp_whole);
   f = fopen(path, "r");
   if (!f)
     return 0;
@@ -72,21 +107,22 @@ int game_list_apply_order(char **names, unsigned count, const char *dir)
 int game_list_save_order(char **names, unsigned count, const char *dir)
 {
   char path[1100];
+  char *text, *p;
+  size_t len = 0;
   unsigned i;
   int ok;
-  FILE *f;
 
   order_path(path, sizeof(path), dir);
   nspire_save_dir_make();
-  f = fopen(path, "w");
-  if (!f)
-    return 0;
-  ok = 1;
   for (i = 0; i < count; i++)
-    if (fprintf(f, "%s\n", names[i]) < 0)
-      ok = 0;
-  if (fclose(f) != 0)
-    ok = 0;
+    len += strlen(names[i]) + 1;
+  text = (char *)malloc(len + 1);
+  if (!text)
+    return 0;
+  for (p = text, i = 0; i < count; i++)
+    p += sprintf(p, "%s\n", names[i]);
+  ok = write_order_file(path, text, len);
+  free(text);
   return ok;
 }
 
@@ -95,20 +131,23 @@ void game_list_forget_order(const char *dir)
   char path[1100];
   order_path(path, sizeof(path), dir);
   remove(path);
+  strcat(path, ".tmp");
+  remove(path);
 }
 
-void game_list_rename(const char *dir, const char *old_name, const char *new_name)
+int game_list_rename(const char *dir, const char *old_name, const char *new_name)
 {
   char path[1100], line[512];
   char *text = NULL, *grown;
   size_t len = 0, cap = 0, n;
-  int changed = 0;
+  int changed = 0, ok = 1;
   FILE *f;
 
   order_path(path, sizeof(path), dir);
+  nspire_tmp_recover(path, order_tmp_whole);
   f = fopen(path, "r");
   if (!f)
-    return;
+    return 1;
   while (fgets(line, sizeof(line), f))
   {
     line[strcspn(line, "\r\n")] = 0;
@@ -126,7 +165,7 @@ void game_list_rename(const char *dir, const char *old_name, const char *new_nam
       {
         free(text);
         fclose(f);
-        return;
+        return 0;
       }
       text = grown;
     }
@@ -135,10 +174,8 @@ void game_list_rename(const char *dir, const char *old_name, const char *new_nam
     len += n;
   }
   fclose(f);
-  if (changed && (f = fopen(path, "w")) != NULL)
-  {
-    fwrite(text, 1, len, f);
-    fclose(f);
-  }
+  if (changed)
+    ok = write_order_file(path, text, len);
   free(text);
+  return ok;
 }

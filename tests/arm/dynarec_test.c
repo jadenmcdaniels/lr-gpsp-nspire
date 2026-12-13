@@ -51,6 +51,26 @@ int main(int argc, char **argv)
     { 20, 275, "the same after a 16-bit DMA rewrote it" },
     { 24, 165, "ARM code in EWRAM" },
     { 28, 275, "the same after DMA rewrote it" },
+    /* Block transfers leaving the IWRAM fast path (core-11, 2026-11-15:
+     * their per-register code at the block's tail) */
+    { 36, 495, "ARM code in IWRAM after an stmia rewrote it" },
+    { 40, 385, "Thumb code in IWRAM after a push rewrote it" },
+    { 44, 495, "ARM code in IWRAM with its stack in EWRAM" },
+    { 48, 385, "Thumb code in IWRAM with its stack in EWRAM" },
+    { 52, 0xE1A00005, "an ldmia across IWRAM's end: the word from its start" },
+    { 56, 495, "ARM code in IWRAM after an stmia across IWRAM's end" },
+    /* An ignored store's return (ext_store_ignore) after a u32_safe call
+     * skipped the tail's "b join" (before fdc1adf, and in the PCWORD_CHECK
+     * build until 2026-11-15) */
+    { 60, 2, "a Thumb push {r1, lr} into the BIOS, then one into EWRAM: both adds after them ran" },
+    { 64, 0x13131313, "the EWRAM push's first word" },
+    /* An SWI's exit from IWRAM code is linked into the ROM cache; the
+     * block made again after a flush (speed10b: copied from the kept one,
+     * that branch moved) */
+    { 68, 12, "ARM code in IWRAM calling the BIOS (Sqrt)" },
+    { 72, 13, "the same after a flush" },
+    { 76, 14, "Thumb code in IWRAM calling the BIOS" },
+    { 80, 15, "the same after a flush" },
   };
   char line[160];
   unsigned i;
@@ -74,8 +94,36 @@ int main(int argc, char **argv)
   }
   reset_gba();
   memset(gamepak_backup, 0xFF, sizeof(gamepak_backup));
+  /* The fast block transfers (arm_emit.h nspire_block_fast) need IWRAM's
+   * data 0xA0000 below reg; without them the cases above test less. */
+  check((u8 *)reg - (iwram + 0x8000) == 0xA0000,
+        "the dynarec's IWRAM fast path for block transfers is on");
   for (frame = 0; frame < 10; frame++)
+  {
     execute_arm_translate(execute_cycles);
+#ifdef NSPIRE_KEEP_TRACE
+    {
+      /* speed10b's trace builds: the RAM cache as the frame ends */
+      void nspire_keep_trace(char *text, u32 size);
+      char trace[160];
+      nspire_keep_trace(trace, sizeof(trace));
+      printf("%s\n", trace);
+    }
+#endif
+  }
+#ifdef NSPIRE_KEEP_CHECK
+  {
+    /* speed10b's check build: the copies of kept blocks against their
+     * translations */
+    extern u32 nspire_keep_check_ok, nspire_keep_check_bad, nspire_keep_check_rom;
+    printf("kept-block check: %u blocks as made, %u not; %u copies linking into the ROM cache\n",
+           (unsigned)nspire_keep_check_ok, (unsigned)nspire_keep_check_bad,
+           (unsigned)nspire_keep_check_rom);
+  }
+#endif
+#ifdef NSPIRE_KEEP_TRACE
+  printf("RAM blocks copied %u\n", (unsigned)reg[REG_RAM_KEEP_USES]);
+#endif
 
   snprintf(line, sizeof(line), "the ROM ran to its end (it was at step %u)", (unsigned)result(32));
   check(result(0) == 0x454E4F44, line);

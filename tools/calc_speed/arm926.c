@@ -56,6 +56,22 @@
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 
 static uint64_t p_fill = 120, p_write = 6, p_word = 6, p_writeback = 48;
+/* On-chip SRAM (the CX II's; nspire_sram.c maps code there): lines whose
+ * fills (instruction or data) cost p_fastfill instead of p_fill, as if the
+ * MMU pointed them at the SRAM (the SRAM experiment of 2026-11-09, by 32
+ * bytes here instead of 4 KB pages). fastfile=PATH: lines "LO HI" (hex, HI
+ * excluded); fastfill=N (default a quarter of fill: the CX II's measured 4x
+ * for data reads; never measured for code); stores that miss cost as normal
+ * memory. Totals in the output's "fast" line. */
+static uint64_t p_fastfill;
+static uint8_t *fast_line;	/* a bit per 32-byte line of the 4 GB */
+static uint64_t stat_fast_ifill, stat_fast_dfill;
+#define IS_FAST(a) (fast_line && (fast_line[((uint32_t) (a)) >> 8] >> ((((uint32_t) (a)) >> 5) & 7) & 1))
+static void fast_range(uint64_t lo, uint64_t hi)
+{
+    for (uint64_t l = lo >> 5; l < (hi + 31) >> 5 && l < (1u << 27); l++)
+	fast_line[l >> 3] |= 1 << (l & 7);
+}
 static uint64_t mark_addr;
 static const char *out_path = "arm926.out";
 static uint64_t first_frame, last_frame = ~(uint64_t) 0;	/* frames whose instructions are listed */
@@ -211,7 +227,7 @@ static void wb_retire(void)
 
 /* A line fill (instruction or data read miss): the write buffer is emptied
  * first, then the line comes in. */
-static uint64_t line_fill(struct insn *in)
+static uint64_t line_fill(struct insn *in, uint64_t addr)
 {
     uint64_t start = now, before = now;
     if (wb_count && wb_done[wb_count - 1] > start)
@@ -219,7 +235,7 @@ static uint64_t line_fill(struct insn *in)
     if (bus_free > start)
 	start = bus_free;
     stat_fill_wait += start - now;
-    stall_to(start + p_fill, in);
+    stall_to(start + (IS_FAST(addr) ? p_fastfill : p_fill), in);
     bus_free = now;
     wb_count = 0;
     return now - before;
@@ -283,8 +299,9 @@ static void vcpu_mem(unsigned int vcpu, qemu_plugin_meminfo_t info, uint64_t vad
 	if (way < 0)
 	{
 	    stat_dmiss++;
+	    stat_fast_dfill += IS_FAST(vaddr);
 	{
-	    uint64_t w = line_fill(in);
+	    uint64_t w = line_fill(in, vaddr);
 	    if (listing)
 		in->dstall += w;
 	}
@@ -341,8 +358,9 @@ static void run_insn(struct insn *in)
 	if (cache_find(&icache, in->pc, &set) < 0)
 	{
 	    stat_imiss++;
+	    stat_fast_ifill += IS_FAST(in->pc);
 	{
-	    uint64_t w = line_fill(in);
+	    uint64_t w = line_fill(in, in->pc);
 	    if (listing)
 		in->istall += w;
 	}
@@ -647,6 +665,9 @@ static void plugin_exit(qemu_plugin_id_t id, void *p)
 		first = 0;
 	    }
     }
+    if (fast_line)
+	fprintf(f, "sram: fill %" PRIu64 ", line fills from it: %" PRIu64 " instruction, %" PRIu64 " data\n",
+		p_fastfill, stat_fast_ifill, stat_fast_dfill);
     fclose(f);
 }
 
@@ -713,12 +734,31 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
 	    icache_bytes = strtoul(v, NULL, 0);
 	else if (!strcmp(argv[i], "dcache"))
 	    dcache_bytes = strtoul(v, NULL, 0);
+	else if (!strcmp(argv[i], "fastfill"))
+	    p_fastfill = strtoull(v, NULL, 0);
+	else if (!strcmp(argv[i], "fastfile"))
+	{
+	    FILE *ff = fopen(v, "r");
+	    unsigned long long lo, hi;
+	    if (!ff)
+	    {
+		fprintf(stderr, "arm926: can't read %s\n", v);
+		return -1;
+	    }
+	    if (!fast_line)
+		fast_line = g_new0(uint8_t, 1u << 24);
+	    while (fscanf(ff, "%llx %llx", &lo, &hi) == 2)
+		fast_range(lo, hi);
+	    fclose(ff);
+	}
 	else
 	{
 	    fprintf(stderr, "arm926: unknown argument %s\n", argv[i]);
 	    return -1;
 	}
     }
+    if (!p_fastfill)
+	p_fastfill = p_fill / 4;
     if (!mark_addr)
 	counting = 1;
     cache_init(&icache, icache_bytes, 4);

@@ -38,5 +38,22 @@ u32 gbz_rom_size(const gbz_rom *rom);
 /* Fills dst (GBZ_PAGE_SIZE bytes) with page 'page'. Returns 0 on success; on
  * failure the page reads as 0xFF bytes and -1 is returned. */
 int gbz_read_page(gbz_rom *rom, u32 page, u8 *dst);
+/* fast17: while not 0, reads of up to this many bytes of the file at once
+ * (many pages a read: one OS read each 256 KB instead of each 32 KB page).
+ * The loading screen sets it for the ROM's load and 0 after (play reads a
+ * page at a time); without the memory for it, pages are read one at a time
+ * as before. */
+extern u32 gbz_load_ahead;
+/* The load is over (every way out of load_gamepak): gbz_load_ahead 0 and
+ * the read-ahead's memory given back now, also when the load stopped
+ * before the ROM's last page (a ROM bigger than the ROM buffer). */
+void gbz_load_ahead_end(void);
+/* What the reads and inflates took (nspire_ticks), counted since the
+ * caller zeroed it: the ROM load's line says it. */
+struct gbz_stats
+{
+  u32 read_ticks, inflate_ticks, reads, bytes;
+};
+extern struct gbz_stats gbz_stats;
 
 #endif

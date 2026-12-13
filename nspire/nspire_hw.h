@@ -6,13 +6,15 @@
 
 #include <stdint.h>
 
-/* Registers used here (PL111 LCD controller, first SP804 timer, keypad). */
+/* Registers used here (PL111 LCD controller, keypad, real-time clock; the
+ * SP804 timers are in nspire.c, the first one's here for the PC build). */
 #define HW_LCD_TIMING0   0xC0000000u
 #define HW_LCD_TIMING1   0xC0000004u
 #define HW_LCD_TIMING2   0xC0000008u
 #define HW_LCD_BASE      0xC0000010u
 #define HW_LCD_CONTROL   0xC0000018u
-#define HW_LCD_RAW_IRQ   0xC0000020u   /* bit 2: vertical compare (once a refresh) */
+#define HW_LCD_IRQ_MASK  0xC000001Cu   /* the PL111's interrupt mask (only read) */
+#define HW_LCD_RAW_IRQ   0xC0000020u   /* bit 2: vertical compare (once a refresh); bit 1: FIFO underflow */
 #define HW_LCD_IRQ_CLEAR 0xC0000028u
 #define HW_LCD_CURRENT   0xC000002Cu   /* the address the LCD reads now */
 #define HW_TIMER_LOAD    0x900C0000u
@@ -20,9 +22,18 @@
 #define HW_TIMER_CONTROL 0x900C0008u
 #define HW_TIMER_CLOCK   0x900C0080u
 #define HW_KEYPAD        0x900E0010u   /* four 32-bit words of key bits */
+/* An older CX's power controller: bits that stop devices' clocks (Firebird's
+ * "disable" and "disable2"), only read, for the timer's log. */
+#define HW_CX_CLOCK_GATES  0x900B0018u
+#define HW_CX_CLOCK_GATES2 0x900B0020u
+#define HW_RTC_SECONDS   0x90090000u   /* the real-time clock: seconds */
 /* CX II LCD backlight: the OS writes 0 (brightest) to 225 (darkest) here
  * (Hackspire, "Memory-mapped I/O ports on CX II", 90130000). */
 #define HW_BACKLIGHT     0x90130014u
+/* An older CX's LCD contrast, which is its backlight (Hackspire, "Memory-
+ * mapped I/O ports on CX", 900F0020): 0x100 is off, about 0x1D0 brightest;
+ * contrast is valid from 0x11A to 0x1CE, 0x174 normal. Higher is brighter. */
+#define HW_CX_BACKLIGHT  0x900F0020u
 
 #ifdef NSPIRE_HOST
 

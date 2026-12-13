@@ -4,12 +4,13 @@
 #   tools/deploy.sh [--no-test] [--dest /gba/_gpSP.tns]
 #   tools/deploy.sh --check    only reads the calculator's copy back and
 #                              compares it with the last upload
-# 1. PC tests (tests/host/run.sh, tests/arm/run.sh, tests/calc_checks.py),
+# 1. PC tests (tests/host/run.sh, tests/arm/run.sh, tests/link_usb/run.sh,
+#    tests/calc_checks.py),
 #    unless --no-test; stops if one fails. Their output goes to the log,
 #    only the counts are shown.
 # 2. make.
 # 3. Reads the calculator's copy twice (they must match) and keeps it in
-#    ~/nspire/build/gpsp-perf-2026-10-14/calc/versions/<date>-before-<commit>/.
+#    $VERSIONS/<date>-before-<commit>/.
 # 4. Puts the old copy's settings area (the 4112-byte GPSPSETS trailer, see
 #    nspire_selfstore.h) on the end of the new build.
 # 5. Uploads it, reads it back and compares md5s (one more read on a
@@ -17,8 +18,8 @@
 # Everything else goes to build/deploy.log.
 set -u
 cd "$(dirname "$0")/.."
-LINK=${LINK:-$HOME/nspire/build/tools/nspire-link}
-VERSIONS=${VERSIONS:-$HOME/nspire/build/gpsp-perf-2026-10-14/calc/versions}
+LINK=${LINK:?set LINK to the nspire-link program}
+VERSIONS=${VERSIONS:?set VERSIONS to the folder for the calculator's old copies}
 DEST=/gba/_gpSP.tns
 TEST=1
 CHECK=0
@@ -44,7 +45,7 @@ if [ $CHECK = 1 ]; then
 fi
 : > "$LOG"
 
-. "$HOME/nspire/build/env.sh" >> "$LOG" 2>&1
+command -v nspire-gcc >/dev/null || . "${NSPIRE_ENV:?put the Ndless toolchain on PATH, or set NSPIRE_ENV to a script that does}" >> "$LOG" 2>&1
 
 pgrep -x nspire-link > /dev/null && fail "another nspire-link is running"
 "$LINK" info >> "$LOG" 2>&1 || fail "calculator not connected"
@@ -54,6 +55,8 @@ if [ $TEST = 1 ]; then
     echo "PC tests:   $(grep -a 'checks,' "$LOG" | cut -d' ' -f1 | paste -sd/) checks, 0 failed"
     tests/arm/run.sh >> "$LOG" 2>&1 || fail "ARM tests"
     echo "ARM tests:  $(grep -a '^ARM tests:' "$LOG" | tail -1 | cut -d' ' -f3-)"
+    tests/link_usb/run.sh >> "$LOG" 2>&1 || fail "link transport tests"
+    echo "Link USB:   all passed"
 fi
 
 NAME=$(git rev-parse --short HEAD)

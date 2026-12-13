@@ -112,8 +112,6 @@ extern u32 nspire_lcd_cache_clean_full;
 extern u32 nspire_fps_overlay;
 /* 1 = skip BLDCNT alpha / fade / semi-transparent combine in video.cc (faster). */
 extern u32 nspire_gba_blend_off;
-/* 0 = libretro video.cc renderer; 1 = legacy old_video/video.c renderer. */
-extern u32 nspire_video_renderer_choice;
 /* 0 = partial SMC + conservative RAM branch emits (default). 1 = classic:
  * flush_dynarec_caches() on SMC and full PC-relative block linking from RAM
  * code (same as ROM emits). */

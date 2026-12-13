@@ -1,4 +1,4 @@
-# Pokemon Emerald from emerald_route_grass.svs.tns (the user's state on a
+# Pokemon Emerald from emerald_route_grass.svs.tns (a state on a
 # route next to tall grass): 3 tiles left, 3 up into the grass, then down
 # and up a tile at a time until a wild Pokemon appears. FROM TO KEY.
 10 58 LEFT

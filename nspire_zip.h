@@ -1,7 +1,7 @@
 /* Games in .zip files, as they are usually downloaded: "Game.zip" renamed to
  * "Game.zip.tns" on the calculator (nspire_zip.c, after PocketSNES's
- * romzip.cpp). The ROM is the first file in the zip ending in .gba or .agb,
- * or else its biggest file. Stored and deflated files are read (what zip
+ * romzip.cpp). The ROM is the first file in the zip ending in .gba or .agb
+ * (a zip without one has no ROM). Stored and deflated files are read (what zip
  * tools write), and the ROM's CRC-32 is checked.
  *
  * A deflated file can only be read from its start, so a zipped game is
@@ -18,6 +18,10 @@ typedef struct zip_rom zip_rom;
 int zip_is_zip(const char *path);
 /* The ROM's file name in the zip, without folders; 0 if it has none. */
 int zip_rom_name(const char *path, char *name, size_t size);
+
+/* How many files (not folders) the zip lists; one more when its list is cut
+ * short. 0 if it is no zip. */
+int zip_file_count(const char *path);
 
 /* Opens the ROM in the zip for reading from its start; NULL if there is no
  * ROM, the zip is damaged, or memory is short. */

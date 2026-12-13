@@ -66,47 +66,81 @@ static const u16 *raw_source_row(const u16 *src, u32 src_pitch, s32 r)
   return src + src_y * src_pitch;
 }
 
+/* One column of a strip of 8 landscape lines (a0 is line y) at d: as one
+ * 16-byte burst, or, in the strips at the picture's edges, without the line
+ * that belongs to a text band (edge 1: line 12, position 227; edge 2: line
+ * 227, position 12), which nspire_video_present.c draws only when its text
+ * changes: a black line written there each frame erased the band's pixels
+ * on it (2026-11-11). */
+static inline __attribute__((always_inline)) void raw_column(u32 *d, u32 a0, u32 a1, u32 a2, u32 a3, u32 a4,
+                                                             u32 a5, u32 a6, u32 a7, int edge)
+{
+  if (edge == 1)
+  {
+    d[0] = a7 | (a6 << 16);
+    d[1] = a5 | (a4 << 16);
+    d[2] = a3 | (a2 << 16);
+    ((u16 *)d)[6] = (u16)a1;
+  }
+  else if (edge == 2)
+  {
+    ((u16 *)d)[1] = (u16)a6;
+    d[1] = a5 | (a4 << 16);
+    d[2] = a3 | (a2 << 16);
+    d[3] = a1 | (a0 << 16);
+  }
+  else
+    store_4_words(d, COLUMN_WORDS(a0, a1, a2, a3, a4, a5, a6, a7));
+}
+
+/* Landscape lines y..y+7 of the raw picture (see nspire_turn_raw). */
+static inline __attribute__((always_inline)) void raw_strip(u16 *dst, const u16 *src, u32 src_pitch, s32 y,
+                                                            int edge)
+{
+  const u16 *r0 = raw_source_row(src, src_pitch, y - 13);
+  const u16 *r1 = raw_source_row(src, src_pitch, y - 12);
+  const u16 *r2 = raw_source_row(src, src_pitch, y - 11);
+  const u16 *r3 = raw_source_row(src, src_pitch, y - 10);
+  const u16 *r4 = raw_source_row(src, src_pitch, y - 9);
+  const u16 *r5 = raw_source_row(src, src_pitch, y - 8);
+  const u16 *r6 = raw_source_row(src, src_pitch, y - 7);
+  const u16 *r7 = raw_source_row(src, src_pitch, y - 6);
+  u32 *d = (u32 *)(dst + 232 - y);
+  u32 x;
+
+  for (x = 0; x < GBA_SCREEN_WIDTH; x += 3)
+  {
+    u32 a0 = r0[x], a1 = r1[x], a2 = r2[x], a3 = r3[x];
+    u32 a4 = r4[x], a5 = r5[x], a6 = r6[x], a7 = r7[x];
+    raw_column(d, a0, a1, a2, a3, a4, a5, a6, a7, edge);
+    d += DST_W / 2;
+
+    a0 = r0[x + 1]; a1 = r1[x + 1]; a2 = r2[x + 1]; a3 = r3[x + 1];
+    a4 = r4[x + 1]; a5 = r5[x + 1]; a6 = r6[x + 1]; a7 = r7[x + 1];
+    raw_column(d, a0, a1, a2, a3, a4, a5, a6, a7, edge);
+    d += DST_W / 2;
+    raw_column(d, a0, a1, a2, a3, a4, a5, a6, a7, edge);
+    d += DST_W / 2;
+
+    a0 = r0[x + 2]; a1 = r1[x + 2]; a2 = r2[x + 2]; a3 = r3[x + 2];
+    a4 = r4[x + 2]; a5 = r5[x + 2]; a6 = r6[x + 2]; a7 = r7[x + 2];
+    raw_column(d, a0, a1, a2, a3, a4, a5, a6, a7, edge);
+    d += DST_W / 2;
+  }
+}
+
 /* 240x160 -> 320x214 (the same picture as upscale_aspect_raw), turned, at
- * landscape lines 13-226; lines 12 and 227 are written black. Source columns
- * 0, 1, 2 become lines 0, 1, 1, 2 of each group of 4. src rows must be
- * 2-byte aligned. */
+ * landscape lines 13-226, exactly between the text bands (lines 0-12 and
+ * 227-239, never written here). Source columns 0, 1, 2 become lines 0, 1,
+ * 1, 2 of each group of 4. src rows must be 2-byte aligned. */
 void nspire_turn_raw(u16 *dst, const u16 *src, u32 src_pitch)
 {
   s32 y;
 
-  for (y = 12; y < 228; y += 8)
-  {
-    const u16 *r0 = raw_source_row(src, src_pitch, y - 13);
-    const u16 *r1 = raw_source_row(src, src_pitch, y - 12);
-    const u16 *r2 = raw_source_row(src, src_pitch, y - 11);
-    const u16 *r3 = raw_source_row(src, src_pitch, y - 10);
-    const u16 *r4 = raw_source_row(src, src_pitch, y - 9);
-    const u16 *r5 = raw_source_row(src, src_pitch, y - 8);
-    const u16 *r6 = raw_source_row(src, src_pitch, y - 7);
-    const u16 *r7 = raw_source_row(src, src_pitch, y - 6);
-    u32 *d = (u32 *)(dst + 232 - y);
-    u32 x;
-
-    for (x = 0; x < GBA_SCREEN_WIDTH; x += 3)
-    {
-      u32 a0 = r0[x], a1 = r1[x], a2 = r2[x], a3 = r3[x];
-      u32 a4 = r4[x], a5 = r5[x], a6 = r6[x], a7 = r7[x];
-      store_4_words(d, COLUMN_WORDS(a0, a1, a2, a3, a4, a5, a6, a7));
-      d += DST_W / 2;
-
-      a0 = r0[x + 1]; a1 = r1[x + 1]; a2 = r2[x + 1]; a3 = r3[x + 1];
-      a4 = r4[x + 1]; a5 = r5[x + 1]; a6 = r6[x + 1]; a7 = r7[x + 1];
-      store_4_words(d, COLUMN_WORDS(a0, a1, a2, a3, a4, a5, a6, a7));
-      d += DST_W / 2;
-      store_4_words(d, COLUMN_WORDS(a0, a1, a2, a3, a4, a5, a6, a7));
-      d += DST_W / 2;
-
-      a0 = r0[x + 2]; a1 = r1[x + 2]; a2 = r2[x + 2]; a3 = r3[x + 2];
-      a4 = r4[x + 2]; a5 = r5[x + 2]; a6 = r6[x + 2]; a7 = r7[x + 2];
-      store_4_words(d, COLUMN_WORDS(a0, a1, a2, a3, a4, a5, a6, a7));
-      d += DST_W / 2;
-    }
-  }
+  raw_strip(dst, src, src_pitch, 12, 1);
+  for (y = 20; y < 220; y += 8)
+    raw_strip(dst, src, src_pitch, y, 0);
+  raw_strip(dst, src, src_pitch, 220, 2);
 }
 
 /* 240x160 unscaled, turned, at landscape (40, 40)-(279, 199). */

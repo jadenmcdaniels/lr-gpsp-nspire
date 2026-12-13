@@ -1394,9 +1394,11 @@ NSPIRE_HOT void set_cpu_mode(cpu_mode_type new_mode)
   reg[CPU_MODE] = new_mode;
 }
 
+// IE & IF first: it is almost always 0 when update_gba asks, and all three
+// tests are pure reads, so the order does not change the answer.
 #define cpu_has_interrupt()                                 \
-  (!(reg[REG_CPSR] & 0x80) && read_ioreg(REG_IME) &&        \
-    (read_ioreg(REG_IE) & read_ioreg(REG_IF)))
+  ((read_ioreg(REG_IE) & read_ioreg(REG_IF)) &&             \
+    read_ioreg(REG_IME) && !(reg[REG_CPSR] & 0x80))
 
 // Returns whether the CPU has a pending interrupt.
 NSPIRE_HOT cpu_alert_type check_interrupt() {
@@ -1483,6 +1485,11 @@ static bool nspire_pc_runs_nowhere(u32 pc)
 #define nspire_stop_if_nowhere()
 #endif
 
+/* The calculator runs games on the dynarec only (dynarec_enable is always
+ * 1 there), so its build leaves the interpreter out (NSPIRE_NO_INTERPRETER,
+ * the Makefile): 65 KB of the program file. The PC tests and the ARM tests
+ * keep it. */
+#ifndef NSPIRE_NO_INTERPRETER
 void execute_arm(u32 cycles)
 {
   u32 opcode;
@@ -3568,6 +3575,7 @@ thumb_loop:
       collapse_flags();
   }
 }
+#endif /* NSPIRE_NO_INTERPRETER */
 
 void init_cpu(void)
 {
@@ -3602,16 +3610,19 @@ void init_cpu(void)
 
 bool cpu_check_savestate(const u8 *src)
 {
-  const u8 *cpudoc = bson_find_key(src, "cpu");
-  if (!cpudoc)
+  u32 regs[REG_ARCH_COUNT];
+  const u8 *cpudoc = bson_find_document(src, "cpu");
+  if (!cpudoc || !bson_contains_key(cpudoc, "bus-value", BSON_TYPE_INT32) ||
+      !bson_read_int32_array(cpudoc, "regs", regs, REG_ARCH_COUNT) ||
+      !bson_check_int32_array(cpudoc, "spsr", 6) ||
+      !bson_check_int32_array(cpudoc, "regmod", 7 * 7))
     return false;
-
-  return bson_contains_key(cpudoc, "bus-value", BSON_TYPE_INT32) &&
-         bson_contains_key(cpudoc, "regs", BSON_TYPE_ARR) &&
-         bson_contains_key(cpudoc, "spsr", BSON_TYPE_ARR) &&
-         bson_contains_key(cpudoc, "regmod", BSON_TYPE_ARR);
+  /* The mode indexes the banked register and SPSR arrays on the next
+   * interrupt or mode switch. Other values are never valid bank indexes. */
+  return (regs[CPU_MODE] == MODE_USER ||
+          (regs[CPU_MODE] >= MODE_SYSTEM && regs[CPU_MODE] <= MODE_UNDEFINED)) &&
+         regs[CPU_HALT_STATE] <= CPU_DMA;
 }
-
 
 bool cpu_read_savestate(const u8 *src)
 {

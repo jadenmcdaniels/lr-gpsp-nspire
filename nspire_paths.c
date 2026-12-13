@@ -4,7 +4,10 @@
 
 #include <os.h>
 #include <ctype.h>
+#include <errno.h>
+#include <stdarg.h>
 #include <dirent.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,7 +22,7 @@ char nspire_program_path[512];
  * program's folder has only the program and the games. */
 static const char *const program_files[] =
 {
-  "gpsp_romdir.tns", "gpsp_clock.tns", "gpsp_perf.txt.tns", "gpsp_results.txt.tns", "gba_bios.bin.tns"
+  "gpsp_romdir.tns", "gpsp_clock.tns", "gpsp_perf.txt.tns", "gpsp_results.txt.tns", BIOS_FILE
 };
 
 /* A game's files are its base name and one of these, or its base name, a
@@ -37,14 +40,20 @@ void nspire_save_file(char *out, size_t size, const char *name)
            name[0] ? "/" : "", name);
 }
 
+void nspire_log_buffered(void *f)
+{
+  if (f)
+    (void)setvbuf((FILE *)f, NULL, _IOFBF, NSPIRE_LOG_BUFFER);
+}
+
 void nspire_save_dir_make(void)
 {
   char dir[600];
   struct stat st;
 
   nspire_save_file(dir, sizeof(dir), "");
-  if (stat(dir, &st) != 0)
-    mkdir(dir, 0755);
+  if (stat(dir, &st) != 0 && mkdir(dir, 0755) == 0)
+    nspire_file_list_touched();
 }
 
 void nspire_normalize_path(char *out, size_t size, const char *path)
@@ -106,7 +115,8 @@ static void move_file(const char *from, const char *to)
 
   if (stat(from, &st) != 0 || stat(to, &st) == 0)
     return;
-  rename(from, to);
+  if (rename(from, to) == 0)
+    nspire_file_list_touched();
 }
 
 /* The slot part of a state's name after its base ("12.svs.tns"): its
@@ -123,6 +133,8 @@ static size_t state_tail(const char *tail)
 /* The names in a folder that pass the test, each malloc'd, in a malloc'd
  * array; *count gets how many. Gathered before anything moves, so the
  * folder isn't changed while it's read. */
+static int folder_unread;   /* the last folder_names couldn't open its folder, or ran out of memory */
+
 static char **folder_names(const char *dir, int (*wanted)(const char *name, const void *arg),
                            const void *arg, unsigned *count)
 {
@@ -132,6 +144,7 @@ static char **folder_names(const char *dir, int (*wanted)(const char *name, cons
   DIR *d = opendir(dir);
 
   *count = 0;
+  folder_unread = d == NULL;
   if (!d)
     return NULL;
   while ((entry = readdir(d)) != NULL)
@@ -143,12 +156,17 @@ static char **folder_names(const char *dir, int (*wanted)(const char *name, cons
       capacity = capacity ? capacity * 2 : 16;
       grown = (char **)realloc(names, capacity * sizeof(*names));
       if (!grown)
+      {
+        folder_unread = 1;
         break;
+      }
       names = grown;
     }
     names[*count] = strdup(entry->d_name);
     if (names[*count])
       (*count)++;
+    else
+      folder_unread = 1;
   }
   closedir(d);
   return names;
@@ -344,19 +362,500 @@ static void move_names_in(const char *from_dir, char **names, unsigned count)
 
 void nspire_move_old_documents_files(void)
 {
+  static const char *const old_folders[] = OLD_SAVE_FOLDERS;
   char docs[600], old_dir[700];
   char **names;
-  unsigned count;
+  unsigned count, i;
   struct stat st;
 
   nspire_normalize_path(docs, sizeof(docs), get_documents_dir());
-  snprintf(old_dir, sizeof(old_dir), "%s%s%s", docs, !strcmp(docs, "/") ? "" : "/", OLD_SAVE_FOLDER);
-  if (stat(old_dir, &st) == 0)
+  for (i = 0; i < sizeof(old_folders) / sizeof(old_folders[0]); i++)
   {
+    snprintf(old_dir, sizeof(old_dir), "%s%s%s", docs, !strcmp(docs, "/") ? "" : "/", old_folders[i]);
+    if (stat(old_dir, &st) != 0)
+      continue;
     names = folder_names(old_dir, is_any_file, NULL, &count);
     move_names_in(old_dir, names, count);
-    rmdir(old_dir);   /* only goes if everything moved */
+    if (rmdir(old_dir) == 0)   /* only goes if everything moved */
+      nspire_file_list_touched();
   }
   names = folder_names(docs, is_documents_settings_file, docs, &count);
   move_names_in(docs, names, count);
+}
+
+/* "dir/name" (dir "/" gives "/name"). */
+static void join(char *out, size_t size, const char *dir, const char *name)
+{
+  snprintf(out, size, "%s%s%s", dir, !strcmp(dir, "/") ? "" : "/", name);
+}
+
+static int is_folder(const char *name, const void *arg)
+{
+  char path[1100];
+  struct stat st;
+
+  if (!strcmp(name, ".") || !strcmp(name, "..") || !strcasecmp(name, SAVE_FOLDER))
+    return 0;
+  join(path, sizeof(path), (const char *)arg, name);
+  return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static int is_bios_name(const char *name, const void *arg)
+{
+  (void)arg;
+  return !strcasecmp(name, BIOS_FILE);
+}
+
+/* The BIOS in dir (any case) moved into the saves folder: 1 if it moved. */
+static int move_bios_from(const char *dir)
+{
+  char from[1100], to[700];
+  char **names;
+  unsigned count;
+  int moved = 0;
+  struct stat st;
+
+  names = folder_names(dir, is_bios_name, NULL, &count);
+  if (count)
+  {
+    join(from, sizeof(from), dir, names[0]);
+    nspire_save_file(to, sizeof(to), BIOS_FILE);
+    move_file(from, to);
+    moved = stat(to, &st) == 0;
+  }
+  free_names(names, count);
+  return moved;
+}
+
+void nspire_tidy_save_folder(void)
+{
+  char path[700], old_path[700], docs[600], dir[1100];
+  char **folders;
+  unsigned count, i;
+  struct stat st;
+
+  nspire_save_file(old_path, sizeof(old_path), OLD_CONFIG_FILE);
+  if (stat(old_path, &st) == 0)
+  {
+    nspire_save_file(path, sizeof(path), CONFIG_FILE);
+    /* SAV-3: a gpsp.cfg.tns of this build's size (more than the 152 bytes
+     * of gpSP's older formats) is the current copy: it stays, the old-named
+     * file goes. An older format is set aside, not removed, until the
+     * rename has worked. */
+    if (stat(path, &st) == 0 && st.st_size > 152)
+    {
+      remove(old_path);
+      nspire_file_list_touched();
+    }
+    else
+    {
+      char prev[720];
+      int had = stat(path, &st) == 0;
+
+      snprintf(prev, sizeof(prev), "%s.prev", path);
+      if (had && rename(path, prev) != 0)
+        return;
+      if (rename(old_path, path) == 0)
+      {
+        remove(prev);
+        nspire_file_list_touched();
+      }
+      else if (had)
+        rename(prev, path);
+    }
+  }
+
+  nspire_save_file(path, sizeof(path), BIOS_FILE);
+  if (stat(path, &st) == 0)
+    return;
+  nspire_normalize_path(docs, sizeof(docs), get_documents_dir());
+  if (move_bios_from(docs))
+    return;
+  folders = folder_names(docs, is_folder, docs, &count);
+  for (i = 0; i < count; i++)
+  {
+    join(dir, sizeof(dir), docs, folders[i]);
+    if (move_bios_from(dir))
+      break;
+  }
+  free_names(folders, count);
+}
+
+/* ---- The OS's file list (nspire_paths.h) ---- */
+
+static int file_list_touched;
+static uint32_t *start_names;
+static unsigned start_count;
+
+static uint32_t name_hash(const char *name)
+{
+  uint32_t hash = 2166136261u;   /* FNV-1a, ignoring case like the OS */
+  for (; *name; name++)
+    hash = (hash ^ (uint32_t)tolower((unsigned char)*name)) * 16777619u;
+  return hash;
+}
+
+static int compare_u32(const void *a, const void *b)
+{
+  uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+  return x < y ? -1 : x > y;
+}
+
+/* The saves folder's names as sorted hashes, malloc'd; NULL if none.
+ * *ok: 0 if the folder couldn't be read or the memory ran out. */
+static uint32_t *save_folder_hashes(unsigned *count, int *ok)
+{
+  char dir[600];
+  char **names;
+  uint32_t *hashes;
+  unsigned i, n;
+
+  nspire_save_file(dir, sizeof(dir), "");
+  names = folder_names(dir, is_any_file, NULL, &n);
+  *ok = !folder_unread;
+  hashes = n ? (uint32_t *)malloc(n * sizeof(*hashes)) : NULL;
+  if (n && !hashes)
+    *ok = 0;
+  *count = hashes ? n : 0;
+  for (i = 0; i < *count; i++)
+    hashes[i] = name_hash(names[i]);
+  free_names(names, n);
+  if (hashes)
+    qsort(hashes, *count, sizeof(*hashes), compare_u32);
+  return hashes;
+}
+
+static int start_listed;          /* nspire_file_list_start read the folder (whole) */
+static char start_dir[600];       /* the saves folder, normalized */
+
+void nspire_file_list_start(void)
+{
+  char dir[600];
+
+  free(start_names);
+  start_names = save_folder_hashes(&start_count, &start_listed);
+  nspire_save_file(dir, sizeof(dir), "");
+  nspire_normalize_path(start_dir, sizeof(start_dir), dir);
+}
+
+unsigned nspire_save_folder_moves;
+
+void nspire_file_list_touched(void)
+{
+  file_list_touched = 1;
+  nspire_save_folder_moves++;
+}
+
+/* fast17: the names in the saves folder that were there at start and that
+ * gpSP removed or renamed away since (nspire_file_gone): the only ones
+ * that can be missing at exit. Exit looks at these alone (a stat each, and
+ * none at all when nothing went), not at the whole folder again (2-3 s on
+ * the CX II at exit). */
+#define GONE_MAX 32
+static char *gone[GONE_MAX];
+static unsigned gone_count;
+static char list_why[120];
+static char list_step[160];
+
+static int ends_tns(const char *name)
+{
+  size_t n = strlen(name);
+  return n > 4 && !strcasecmp(name + n - 4, ".tns");
+}
+
+/* (r19-quiet) the .tns files this run made outside the saves folder (the file did not exist when it was opened
+ * to write: nspire_fswrap.c's fopen): the OS's list never had them. The last MADE_MAX (a name forgotten is
+ * looked up at the exit like any other: never a list left wrong). */
+#define MADE_MAX 16
+static uint32_t made[MADE_MAX];
+static unsigned made_n;
+
+static int made_here(const char *clean)
+{
+  uint32_t hash = name_hash(clean);
+  unsigned i;
+
+  for (i = 0; i < MADE_MAX && i < made_n; i++)
+    if (made[i] == hash)
+      return 1;
+  return 0;
+}
+
+void nspire_file_made(const char *path)
+{
+  char clean[600];
+  const char *slash;
+  struct stat st;
+
+  if (!path || !start_listed || !strncmp(path, "usb:", 4))
+    return;
+  nspire_normalize_path(clean, sizeof(clean), path);
+  slash = strrchr(clean, '/');
+  if (!slash || !ends_tns(slash + 1) || ((size_t)(slash - clean) == strlen(start_dir) &&
+                                         !strncasecmp(clean, start_dir, (size_t)(slash - clean))))
+    return;   /* (the saves folder's: the start's list says) */
+  if (made_here(clean) || stat(clean, &st) == 0)
+    return;
+  made[made_n++ % MADE_MAX] = name_hash(clean);
+}
+
+void nspire_file_gone(const char *path)
+{
+  char clean[600], dir[600];
+  const char *slash, *name;
+  uint32_t hash;
+  unsigned i;
+
+  if (!path || !strncmp(path, "usb:", 4))
+    return;   /* a USB drive's file: not in the OS's list */
+  nspire_normalize_path(clean, sizeof(clean), path);
+  slash = strrchr(clean, '/');
+  name = slash ? slash + 1 : clean;
+  /* The OS lists only .tns files (and folders): a .tmp, a .rollback or a
+   * marker without .tns going is nothing it showed. */
+  if (!ends_tns(name))
+    return;
+  snprintf(dir, sizeof(dir), "%.*s", slash ? (int)(slash - clean) : 0, clean);
+  if (!start_listed || !slash)
+  {
+    /* (not known what the start listed) the list is read again, as for a move */
+    if (!file_list_touched)
+      snprintf(list_why, sizeof(list_why), "%.100s went", name);
+    file_list_touched = 1;
+    return;
+  }
+  if (strcasecmp(dir, start_dir))
+  {
+    /* (r19-quiet) a .tns elsewhere (a game's folder, the Bluetooth key store's folder): one this run made there
+     * (nspire_file_made: a key store's new copy renamed into place) was never in the OS's list; any other is
+     * looked up at the exit as a saves folder's name is (there again: nothing changed). Was: the list read again
+     * at every such name, 7.7 s at a CX II's exit after the key store was saved once (its remove and rename). */
+    if (made_here(clean))
+      return;
+  }
+  else
+  {
+    hash = name_hash(name);
+    if (!start_names || !bsearch(&hash, start_names, start_count, sizeof(hash), compare_u32))
+      return;   /* made in this run (a state, a log, a marker): the list never had it */
+  }
+  for (i = 0; i < gone_count; i++)
+    if (!strcasecmp(gone[i], clean))
+      return;
+  if (gone_count == GONE_MAX || !(gone[gone_count] = strdup(clean)))
+  {
+    snprintf(list_why, sizeof(list_why), "more than %d names went", GONE_MAX);
+    file_list_touched = 1;
+    return;
+  }
+  gone_count++;
+}
+
+/* (r19-usb-quit) A name renamed onto: there again (a state's replace puts
+ * the new file under the slot's name after setting the old one aside: the
+ * name went and came back, nothing for the exit to look up). 492b4be's CX:
+ * "file list looked at (unchanged: 7 name(s) looked at) 91". */
+void nspire_file_back(const char *path)
+{
+  char clean[600];
+  unsigned i;
+
+  if (!path || !gone_count || !strncmp(path, "usb:", 4))
+    return;
+  nspire_normalize_path(clean, sizeof(clean), path);
+  for (i = 0; i < gone_count; i++)
+    if (!strcasecmp(gone[i], clean))
+    {
+      free(gone[i]);
+      gone[i] = gone[--gone_count];
+      return;
+    }
+}
+
+int nspire_save_folder_had(const char *name)
+{
+  uint32_t hash = name_hash(name);
+  if (!start_listed)
+    return 1;   /* not known: maybe */
+  return start_names && bsearch(&hash, start_names, start_count, sizeof(hash), compare_u32) != NULL;
+}
+
+const char *nspire_file_list_why(void)
+{
+  return list_step[0] ? list_step : "file list looked at";
+}
+
+#ifdef NSPIRE_HOST
+/* The tests start over (on the calculator a start is a new program). */
+void nspire_file_list_untouch(void)
+{
+  file_list_touched = 0;
+  made_n = 0;
+  while (gone_count)
+    free(gone[--gone_count]);
+  list_why[0] = 0;
+}
+#endif
+
+static int list_result(int changed, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static int list_result(int changed, const char *fmt, ...)
+{
+  va_list ap;
+  char why[120];
+
+  va_start(ap, fmt);
+  vsnprintf(why, sizeof(why), fmt, ap);
+  va_end(ap);
+  snprintf(list_step, sizeof(list_step), "file list looked at (%s: %s)", changed ? "changed" : "unchanged", why);
+  return changed;
+}
+
+int nspire_file_list_changed(void)
+{
+  struct stat st;
+  unsigned i;
+
+  if (file_list_touched)
+    return list_result(1, "%s", list_why[0] ? list_why : "a move, a new folder or the ROM manager");
+  for (i = 0; i < gone_count; i++)
+    if (stat(gone[i], &st) != 0)
+    {
+      const char *slash = strrchr(gone[i], '/');
+      return list_result(1, "%s gone, %u looked at", slash ? slash + 1 : gone[i], gone_count);
+    }
+  return list_result(0, "%u name(s) looked at", gone_count);
+}
+
+/* On the calculator rename does not replace an existing file. Keep the
+ * previous complete file until the new one has its final name, and leave
+ * a recoverable rollback file if restoring the name fails too. */
+static int rollback_path(const char *path, char *out, size_t size)
+{
+  int n = snprintf(out, size, "%s.rollback", path);
+  return n >= 0 && (size_t)n < size;
+}
+
+int nspire_file_recover(const char *path)
+{
+  char old[640];
+  struct stat st;
+  if (!rollback_path(path, old, sizeof(old)))
+    return 0;
+  if (stat(path, &st) == 0)
+    return S_ISREG(st.st_mode);
+  if (errno != ENOENT)
+    return 0;
+  if (stat(old, &st) != 0)
+    return errno == ENOENT;
+  return S_ISREG(st.st_mode) && rename(old, path) == 0;
+}
+
+/* (r19-snd) The same, one OS call or two a step (a save's parts at the
+ * game's frames' ends: nspire_states.c, nspire_backup.c), the same calls in
+ * the same order; between two steps the files are as the one-call version
+ * leaves them between its calls (the old file, or its rollback copy, kept
+ * until the new one has its name), so a reset or a quit there loses
+ * nothing nspire_file_recover doesn't bring back. */
+enum { R_CHECK, R_RENAME, R_TIDY, R_STAT, R_ASIDE, R_PUT, R_DROP };
+
+int nspire_file_replace_begin(struct nspire_replace *r, const char *tmp, const char *path)
+{
+  r->tmp = tmp;
+  r->path = path;
+  r->step = R_CHECK;
+  return !strcmp(tmp, path) || !rollback_path(path, r->old, sizeof(r->old)) || !strcmp(tmp, r->old) ? 0 : 1;
+}
+
+int nspire_file_replace_step(struct nspire_replace *r)
+{
+  struct stat st;
+  switch (r->step)
+  {
+  case R_CHECK:
+    if (stat(r->tmp, &st) != 0 || !S_ISREG(st.st_mode) || !nspire_file_recover(r->path))
+      return 0;
+    r->step = R_RENAME;
+    return NSPIRE_REPLACE_BUSY;
+  case R_RENAME:
+    /* Atomic replacement on hosts that support it; a plain move when the
+     * target does not yet exist on the calculator. */
+    r->step = rename(r->tmp, r->path) == 0 ? R_TIDY : R_STAT;
+    return NSPIRE_REPLACE_BUSY;
+  case R_TIDY:
+    if (stat(r->old, &st) == 0 && S_ISREG(st.st_mode))
+      remove(r->old); /* leftover from an earlier committed replacement */
+    return 1;
+  case R_STAT:
+    if (stat(r->path, &st) != 0 || !S_ISREG(st.st_mode))
+      return 0;
+    /* An earlier successful replacement may have left its rollback copy.
+     * The current path is still complete while that obsolete copy goes. */
+    if (stat(r->old, &st) == 0)
+    {
+      if (!S_ISREG(st.st_mode) || remove(r->old) != 0)
+        return 0;
+    }
+    else if (errno != ENOENT)
+      return 0;
+    r->step = R_ASIDE;
+    return NSPIRE_REPLACE_BUSY;
+  case R_ASIDE:
+    if (rename(r->path, r->old) != 0)
+      return 0;
+    r->step = R_PUT;
+    return NSPIRE_REPLACE_BUSY;
+  case R_PUT:
+    if (rename(r->tmp, r->path) != 0)
+    {
+      (void)rename(r->old, r->path); /* otherwise recover it when next opened */
+      return 0;
+    }
+    r->step = R_DROP;
+    return NSPIRE_REPLACE_BUSY;
+  case R_DROP:
+    remove(r->old);
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+int nspire_file_replace(const char *tmp, const char *path)
+{
+  struct nspire_replace r;
+  int done;
+  if (!nspire_file_replace_begin(&r, tmp, path))
+    return 0;
+  while ((done = nspire_file_replace_step(&r)) == NSPIRE_REPLACE_BUSY)
+    ;
+  return done;
+}
+
+/* Explicit deletion must also discard recovery versions, or the next
+ * startup would restore a save the user just removed. Validate all names
+ * first and remove recovery versions while the current file still exists. */
+int nspire_file_delete(const char *path)
+{
+  char old[640], tmp[640];
+  const char *names[3] = { old, tmp, path };
+  struct stat st;
+  unsigned present = 0;
+  int i, n = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+  if (!rollback_path(path, old, sizeof(old)) || n < 0 || (size_t)n >= sizeof(tmp))
+    return 0;
+  for (i = 0; i < 3; i++)
+  {
+    if (stat(names[i], &st) == 0)
+    {
+      if (!S_ISREG(st.st_mode))
+        return 0;
+      present |= 1u << i;
+    }
+    else if (errno != ENOENT)
+      return 0;
+  }
+  for (i = 0; i < 3; i++)
+    if ((present & (1u << i)) && remove(names[i]) != 0)
+      return 0;
+  return present != 0;
 }

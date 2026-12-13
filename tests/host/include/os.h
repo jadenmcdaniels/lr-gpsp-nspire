@@ -30,7 +30,10 @@ const char *get_documents_dir(void);
 int NU_Current_Dir(const char *drive, char *path);
 void refresh_osscr(void);
 
+/* gpsp-host --model cx makes it an original CX (landscape LCD, no CX II
+ * clock or backlight registers). */
+extern int host_is_cx2;
 #define is_classic 0
-#define is_cx2 1
+#define is_cx2 host_is_cx2
 
 #endif

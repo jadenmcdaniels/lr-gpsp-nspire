@@ -83,7 +83,6 @@ static void list_screens(const u16 *world)
   for (i = 0; i < 5; i++)
   {
     v.rows[i].file = games[i];
-    v.rows[i].number = (i + 1) % 10;
   }
   v.picked_row = 4;
   v.marked_row = -1;
@@ -92,7 +91,7 @@ static void list_screens(const u16 *world)
   v.dir_picked = -1;
   v.status = "";
   ui_scale(pic, STATE_PIC_W, STATE_PIC_H, world, 240, 160, 240);
-  ui_scale(details.picture, 120, 80, pic, STATE_PIC_W, STATE_PIC_H, STATE_PIC_W);
+  ui_scale(details.picture, STATE_PIC_W, STATE_PIC_H, pic, STATE_PIC_W, STATE_PIC_H, STATE_PIC_W);
   details.ready = details.has_picture = 1;
   details.states = 16;
   details.newest = 15;
@@ -132,7 +131,7 @@ static void menu_screens(const u16 *world, const u16 *battle)
 {
   static const char *const tabs[] = { "Graphics", "Emulator", "Controls", "Saving", "About" };
   static const char *const main_rows[] = { "Resume", "Save state", "Load state", "Restart", "Settings",
-                                           "Save manager", "ROM manager", "Game list", "Exit gpSP" };
+                                           "Save manager", "ROM manager", "Link", "Game list", "Exit gpSP" };
   static u16 paused[STATE_PIC_W * STATE_PIC_H], slot[STATE_PIC_W * STATE_PIC_H];
   static struct ui_menu_view v;
   int i;
@@ -147,15 +146,15 @@ static void menu_screens(const u16 *world, const u16 *battle)
   v.tab_count = 5;
   v.title = "Pokemon: Emerald Version";
   v.status = "";
-  for (i = 0; i < 9; i++)
+  for (i = 0; i < 10; i++)
   {
     snprintf(v.rows[i].label, sizeof(v.rows[i].label), "%s", main_rows[i]);
-    v.rows[i].gap_before = i == 4 || i == 7;
+    v.rows[i].gap_before = i == 4 || i == 8;
   }
   snprintf(v.rows[1].value, sizeof(v.rows[1].value), "016");
   snprintf(v.rows[2].value, sizeof(v.rows[2].value), "015");
   v.rows[2].kind = UI_ROW_PICK;
-  v.count = 9;
+  v.count = 10;
 
   v.picked = 2;
   v.picture = slot;
@@ -180,10 +179,10 @@ static void menu_screens(const u16 *world, const u16 *battle)
     static const char *const rows[][2] = {
       { "Display scaling", "3:2, smooth" }, { "Screen brightness", "9" }, { "Frameskip type", "Off" },
       { "Frameskip value", "4" }, { "Frameskip variation", "Uniform" }, { "LCD framebuffer cache", "Range" },
-      { "Show FPS counter", "On" }, { "GBA blending (BLDCNT)", "On" }, { "Video renderer", "video.cc" },
+      { "Show FPS counter", "On" }, { "GBA blending (BLDCNT)", "On" },
       { "Fast forward max speed", "Unlimited" }, { "Run speed test", NULL },
     };
-    for (i = 0; i < 11; i++)
+    for (i = 0; i < 10; i++)
     {
       snprintf(v.rows[i].label, sizeof(v.rows[i].label), "%s", rows[i][0]);
       if (rows[i][1])
@@ -192,57 +191,31 @@ static void menu_screens(const u16 *world, const u16 *battle)
         v.rows[i].kind = UI_ROW_PICK;
       }
     }
-    v.count = 11;
+    v.count = 10;
   }
   v.help = "3:2 keeps the GBA's shape (320x214); full screen fills it. Smooth blends the pixels, sharp is "
            "the fastest. Small: the GBA's own 240x160.";
   screen_name = "graphics";
   ui_menu_draw(&v);
 
-  /* Controls, setting the second key of B */
-  memset(v.rows, 0, sizeof(v.rows));
-  v.page = 2;
-  {
-    static const char *const rows[][3] = {
-      { "D-pad up", "8", "" }, { "D-pad down", "5", "" }, { "D-pad left", "4", "" }, { "D-pad right", "6", "" },
-      { "A", "del", "7" }, { "B", "var", "" }, { "L", "scratch", "" },
-    };
-    for (i = 0; i < 7; i++)
-    {
-      snprintf(v.rows[i].label, sizeof(v.rows[i].label), "%s", rows[i][0]);
-      snprintf(v.rows[i].value, sizeof(v.rows[i].value), "%s", rows[i][1]);
-      snprintf(v.rows[i].value2, sizeof(v.rows[i].value2), "%s", rows[i][2]);
-      v.rows[i].kind = UI_ROW_KEYS;
-      v.rows[i].key_column = 1;
-    }
-    v.count = 24;
-  }
-  v.picked = 5;
-  v.help = "Left/right: key 1 or 2. Enter: set it (hold a key and press another for a combination). del: clear.";
-  screen_name = "controls";
-  ui_menu_draw(&v);
-  v.capturing = 1;
-  v.status = "Press the key (or two keys together). An arrow cancels.";
-  screen_name = "controls_capture";
-  ui_menu_draw(&v);
-  v.capturing = 0;
-  v.status = "";
-
   /* Saving */
   memset(v.rows, 0, sizeof(v.rows));
   v.page = 3;
   {
     static const char *const rows[] = { "Auto-increment slot on save", "Save a state when leaving",
-                                        "Load newest state on start", "Update backup", "Compress saves" };
-    for (i = 0; i < 5; i++)
+                                        "Load newest state on start", "Autosave", "Autosave to",
+                                        "Update backup", "Compress saves" };
+    for (i = 0; i < 7; i++)
     {
       snprintf(v.rows[i].label, sizeof(v.rows[i].label), "%s", rows[i]);
       v.rows[i].kind = UI_ROW_SWITCH;
       v.rows[i].on = i != 1;
     }
-    v.rows[3].kind = UI_ROW_PICK;
-    snprintf(v.rows[3].value, sizeof(v.rows[3].value), "Automatic");
-    v.count = 5;
+    v.rows[3].kind = v.rows[4].kind = v.rows[5].kind = UI_ROW_PICK;
+    snprintf(v.rows[3].value, sizeof(v.rows[3].value), "every 5 min");
+    snprintf(v.rows[4].value, sizeof(v.rows[4].value), "a new slot");
+    snprintf(v.rows[5].value, sizeof(v.rows[5].value), "Automatic");
+    v.count = 7;
   }
   v.picked = 1;
   v.help = "Save+Exit, Exit gpSP and Load new game save a state first, to carry on from there next time.";

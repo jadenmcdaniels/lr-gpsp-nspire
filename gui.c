@@ -22,6 +22,7 @@
 #include <unistd.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <time.h>
 
 #endif
 
@@ -36,7 +37,6 @@
 #include "common.h"
 #endif
 #include "gui.h"
-#include "font.h"
 
 #if defined(NSPIRE_LIBRETRO)
 #include "gba_memory.h"
@@ -47,10 +47,26 @@
 #include "nspire_keys.h"
 #include "nspire_states.h"
 #include "nspire_clock.h"
+#include "nspire_sram.h"
 #include "nspire_brightness.h"
 #include "nspire_game_list.h"
 #include "nspire_ui_screens.h"
+#include "nspire_dialog.h"
+#include "nspire_link.h"
+#include "nspire_usbpad_glue.h"
+#include "nspire_drive.h"
+#include "nspire_audio.h"
+#include "nspire_bt_glue.h"
+#include "nspire_cheats.h"
+#include "nspire_places.h"
+#include "nspire_bluetooth.h"
 #include "nspire.h"
+#include "nspire_usbquiet.h"
+
+#if defined(NSPIRE_LIBRETRO)
+/* Advanced > Link speed: nspire_link_speed.c owns it (the fast link); this weak one is for builds without that file. */
+__attribute__((weak)) uint32_t nspire_link_speed = 0;
+#endif
 #endif
 
 #if defined(NSPIRE_LIBRETRO)
@@ -65,62 +81,42 @@ static void nspire_clamp_rom_buffer_size(void)
   else if (nspire_rom_buffer_size_choice > 32)
     nspire_rom_buffer_size_choice = 32;
 }
+
+/* save17: what a failed save or load says, by its true cause (states_failure; the link log has its step,
+ * errno and sizes). r16 said "The calculator is full" to every failed save. */
+static const char *state_failure_text(int saving)
+{
+  static char text[160];
+  const struct states_failure *f = states_failure(saving ? STATES_SAVING : STATES_LOADING);
+  switch (f->why)
+  {
+  case STATES_WHY_MEMORY:
+    return saving ? "There isn't enough free memory for it now. Close open documents, or quit gpSP and start it "
+                    "again, then try again." :
+                    "There isn't enough free memory to load it now. Quit gpSP and start it again, then load it.";
+  case STATES_WHY_FULL:
+    if (f->free < 0)
+      return "The calculator is full. Delete a file or a game, then try again.";
+    snprintf(text, sizeof(text), "The calculator is full: %ld" "\xa0" "KB free, it needs %lu" "\xa0" "KB. Delete a file "
+             "or a game, then try again.", f->free / 1024, (f->need + 1023) / 1024);
+    return text;
+  case STATES_WHY_FOREIGN:
+    return "It isn't a state this gpSP can read (another version's?). Pick another slot. The game goes on as it was.";
+  case STATES_WHY_FILE:
+    snprintf(text, sizeof(text), "The file %s failed. %s", f->step ? f->step : "write",
+             saving ? "Try again, or pick another slot." : "Pick another slot. The game goes on as it was.");
+    return text;
+  default:
+    return saving ? "Try again, or pick another slot." : "Pick another slot. The game goes on as it was.";
+  }
+}
 #endif
 
 #define MAX_PATH 1024
 
 // Blatantly stolen and trimmed from MZX (megazeux.sourceforge.net)
 
-#if defined(NSPIRE_LIBRETRO)
-
 #define FILE_LIST_ROWS UI_LIST_ROWS
-
-#elif defined(GP2X_BUILD) || defined(NSPIRE_BUILD)
-
-#define FILE_LIST_ROWS ((int)((SDL_SCREEN_HEIGHT - 40) / FONT_HEIGHT))
-#define FILE_LIST_POSITION 5
-#define DIR_LIST_POSITION 260
-
-#else
-
-#define FILE_LIST_ROWS 25
-#define FILE_LIST_POSITION 5
-#define DIR_LIST_POSITION 360
-
-#endif
-
-#ifdef PSP_BUILD
-
-#define color16(red, green, blue)                                             \
-  (blue << 11) | (green << 5) | red                                           \
-
-#elif defined(NSPIRE_BUILD)
-/* 5:6:5, as the LCD (nspire_ui.h) */
-#define color16(red, green, blue)                                             \
-  (((red) << 11) | ((green) << 5) | (blue))
-
-#else
-
-#define color16(red, green, blue)                                             \
-  (red << 11) | (green << 5) | blue                                           \
-
-#endif
-
-#ifdef GP2X_BUILD
-
-#define COLOR_BG            color16(0, 0, 0)
-
-#else
-
-#define COLOR_BG            color16(2, 8, 10)
-
-#endif
-
-#define COLOR_ROM_INFO      color16(22, 36, 26)
-#define COLOR_ACTIVE_ITEM   color16(31, 63, 31)
-#define COLOR_INACTIVE_ITEM color16(13, 40, 18)
-#define COLOR_FRAMESKIP_BAR color16(15, 31, 31)
-#define COLOR_HELP_TEXT     color16(16, 40, 24)
 
 #ifdef PSP_BUILD
   u8 *clock_speed_options[] =
@@ -195,41 +191,89 @@ int sort_function(const void *dest_str_ptr, const void *src_str_ptr)
 }
 
 #if defined(NSPIRE_LIBRETRO)
-/* The picked game's details (its newest state's picture, how many states,
- * the file's size) are looked up once it has stayed picked for a sixth of
- * a second, so holding an arrow doesn't wait for files. */
+/* What the game list shows beside the names is the picked game's: its
+ * latest save's picture, when that was, how many saves. Looked up once the
+ * list has rested on a game for a sixth of a second (holding an arrow
+ * doesn't wait for files); the names themselves need no files. */
 static struct ui_list_details list_details;
 static char list_details_file[256];
-static u32 list_picked_at;
-static int list_redraw;   /* a folder was just opened: draw it whatever */
+static u32 list_moved_at;   /* the last time the pick or the first line changed */
+static int list_redraw;     /* a folder was just opened: draw it whatever */
+static int list_version;    /* changes when something looked up changes what is drawn */
 
-static void list_look_up(const char *dir, const char *file)
+/* The grid's pictures: each game on the screen's latest save's, looked up
+ * one a draw once the list rests (as the picked game's details are). */
+static u16 grid_pics[UI_LIST_ROWS][144 * 96];
+static char grid_file[UI_LIST_MAX][256];
+static s8 grid_state[UI_LIST_MAX];   /* 0: not looked up; 1: has a picture; -1: none */
+static char grid_facts[UI_LIST_MAX][24];   /* "4 saves" (UI17: each tile's) */
+static char grid_age[UI_LIST_MAX][12];     /* and when the last one was: "2 h" */
+/* UI17: the games a line each (v), not the store's grid; kept while gpSP runs */
+static int list_lines;
+
+static void list_cache_clear(void)
 {
-  static u16 picture[STATE_PIC_W * STATE_PIC_H];
-  char path[MAX_PATH + 256];
-  struct stat st;
-  size_t len = strlen(dir);
+  int r;
+  for(r = 0; r < UI_LIST_MAX; r++)
+    grid_file[r][0] = 0;
+  list_details_file[0] = 0;
+  list_details.ready = 0;
+  list_version++;
+}
 
-  snprintf(path, sizeof(path), "%s%s%s", dir, len && dir[len - 1] == '/' ? "" : "/", file);
-  list_details.has_picture = states_peek(path, &list_details.states, &list_details.newest, picture);
-  if(list_details.has_picture)
-    ui_scale(list_details.picture, 120, 80, picture, STATE_PIC_W, STATE_PIC_H, STATE_PIC_W);
-  list_details.bytes = stat(path, &st) == 0 ? (long)st.st_size : 0;
+static void list_path(char *path, size_t size, const char *dir, const char *file)
+{
+  size_t len = strlen(dir);
+  snprintf(path, size, "%s%s%s", dir, len && dir[len - 1] == '/' ? "" : "/", file);
+}
+
+/* The picked game: its latest save's picture, "2 days ago", how many saves.
+ * 0 while that isn't known: what was looked up before shows at once, files
+ * are read only with read_files (and a key stops that: states_yield). */
+static int list_look_up(const char *dir, const char *file, int read_files)
+{
+  char path[MAX_PATH + 256];
+  long when = 0;
+  int has;
+
+  list_path(path, sizeof(path), dir, file);
+  has = states_peek_soon(path, &list_details.states, &list_details.newest, list_details.picture, &when,
+   read_files);
+  if(has < 0)
+    return 0;
+  list_details.has_picture = has;
+  list_details.bytes = 0;   /* (not shown: no stat of the ROM at each pick) */
+  list_details.facts[0] = 0;
+  if(!list_details.states)
+    snprintf(list_details.facts, sizeof(list_details.facts), "Not played yet");
+  else
+    ui_when(when, (long)time(NULL), 0, list_details.facts, sizeof(list_details.facts));
   list_details.ready = 1;
+  list_version++;
+  return 1;
 }
 
 /* Draws the list when something on it changed. */
+/* r19: the top row's words, as the games' grid and the saves' draw them: the menu's (menu() names them before it
+ * opens either), or the ones there are without a game: SETTINGS in the left corner, GAMES in the middle, QUIT in
+ * the right corner (with a game paused SAVES before GAMES). GAMES is word nav_games, SAVES nav_saves (-1: none). */
+static char nav_text[8][16] = { "Settings", "Games", "Quit" };
+static const char *nav_names[8] = { nav_text[0], nav_text[1], nav_text[2] };
+static int nav_count = 3, nav_games = 1, nav_saves = -1;
+
 static void list_draw(u8 **files, u32 num_files, const char *const *dirs, u32 num_dirs,
- const char *dir_name, u32 column, s32 file_picked, s32 file_first, u32 dir_picked,
- u32 dir_first, int moving, const char *status)
+ const char *dir_name, s32 file_picked, s32 file_first, int moving, const char *status, int nav_focus)
 {
   static struct ui_list_view last;
-  static int last_ready;
+  static int last_ready, last_version, last_pick = -1, last_first = -1;
   static char last_status[80];
+  static u32 scroll_from;     /* when the picked name started to wait for its scroll */
+  static int scrolling_for = -1;
   struct ui_list_view v;
   const char *folder, *end;
   char folder_name[64];
   int r;
+  u32 now = nspire_ticks();
 
   memset(&v, 0, sizeof(v));
   /* the folder's own name: "/documents/gba/" -> "gba" */
@@ -243,62 +287,169 @@ static void list_draw(u8 **files, u32 num_files, const char *const *dirs, u32 nu
   if(!strcasecmp(folder_name, "documents") || !folder_name[0])
     snprintf(folder_name, sizeof(folder_name), "My Documents");
   v.folder = folder_name;
+  v.tabs = nav_names;
+  v.tab_count = nav_count;
+  v.tab_on = nav_games;
+  v.nav_focus = nav_focus;
+  v.path = dir_name;
   v.games = (int)num_files;
+  v.items = (int)(num_files + num_dirs);
   v.first = file_first;
   v.picked_row = v.marked_row = -1;
-  for(r = 0; r < UI_LIST_ROWS && file_first + r < (s32)num_files; r++)
+  if(file_picked != last_pick || file_first != last_first)
   {
-    v.rows[r].file = (const char *)files[file_first + r];
-    v.rows[r].number = file_first + r < 10 ? (file_first + r + 1) % 10 : -1;
+    last_pick = file_picked;
+    last_first = file_first;
+    list_moved_at = now;
+  }
+  v.lines = list_lines;
+  for(r = 0; r < (list_lines ? UI_LIST_LINES : UI_LIST_ROWS) && file_first + r < (s32)(num_files + num_dirs); r++)
+  {
+    const char *file;
+
+    if(file_first + r >= (s32)num_files)
+    {
+      /* r19: a folder, after the games (dirs' first is the way up: shown last): its name, no picture */
+      v.rows[r].file = dirs[((u32)(file_first + r) - num_files + 1) % num_dirs];
+      v.rows[r].folder = 1;
+      v.rows[r].looked_up = 1;
+      grid_file[r][0] = 0;
+      grid_state[r] = 0;
+      if(file_first + r == file_picked)
+      {
+        if(!nav_focus)
+          v.picked_row = r;
+        else
+          v.marked_row = r;
+      }
+      continue;
+    }
+    file = (const char *)files[file_first + r];
+    v.rows[r].file = file;
+    if(strcmp(grid_file[r], file))
+    {
+      snprintf(grid_file[r], sizeof(grid_file[r]), "%s", file);
+      grid_state[r] = 0;
+      grid_facts[r][0] = grid_age[r][0] = 0;
+    }
+    v.rows[r].picture = grid_state[r] == 1 && !list_lines ? grid_pics[r] : NULL;
+    v.rows[r].looked_up = grid_state[r] != 0;
+    memcpy(v.rows[r].facts, grid_facts[r], sizeof(v.rows[r].facts));
+    memcpy(v.rows[r].age, grid_age[r], sizeof(v.rows[r].age));
     if(file_first + r == file_picked)
     {
-      if(column == 0)
+      if(!nav_focus)
         v.picked_row = r;
       else
         v.marked_row = r;
     }
   }
   v.moving = moving;
-  v.dirs = dirs;
-  v.dir_count = (int)num_dirs;
-  v.dir_first = (int)dir_first;
-  v.dir_picked = column == 1 ? (int)dir_picked : -1;
+  v.dir_picked = -1;
   v.status = status;
   v.details = &list_details;
+  v.resume = gamepak_filename[0] != 0;
+  v.has_usb = nspire_drive_enabled();
 
-  if(column == 0 && file_picked < (s32)num_files)
   {
-    const char *file = (const char *)files[file_picked];
-    if(strcmp(file, list_details_file))
+    /* What was looked up before (since gpSP started) shows at once; files are read once the pick has rested a
+     * sixth of a second, the picked game first, then the other tiles' pictures, one a draw. (r19: the tiles are
+     * looked up whatever is picked: a folder too.) */
+    int picked_game = file_picked < (s32)num_files;
+    int rested = now - list_moved_at >= NSPIRE_TICK_HZ / 6, read = 0;
+
+    if(picked_game)
     {
-      snprintf(list_details_file, sizeof(list_details_file), "%s", file);
-      list_details.ready = 0;
-      list_picked_at = nspire_ticks();
+      const char *file = (const char *)files[file_picked];
+      if(strcmp(file, list_details_file))
+      {
+        snprintf(list_details_file, sizeof(list_details_file), "%s", file);
+        list_details.ready = 0;
+      }
+      else if(!moving && !list_details.ready && !list_look_up(dir_name, file, 0) && rested)
+      {
+        list_look_up(dir_name, file, 1);
+        read = 1;
+      }
     }
-    else if(!list_details.ready && !moving &&
-     nspire_ticks() - list_picked_at >= NSPIRE_TICK_HZ / 6)
-      list_look_up(dir_name, file);
+    /* (while a game is moved, only what is kept already: the tile it passes shows its picture, nothing is read) */
+    if(moving || !picked_game || list_details.ready || read)
+      for(r = 0; r < UI_LIST_MAX && v.rows[r].file; r++)
+        if(!grid_state[r] && !v.rows[r].folder)
+        {
+          char path[MAX_PATH + 256];
+          int count, newest, has;
+          long when;
+          /* (the lines show no pictures: one place for the one being read) */
+          u16 *pic = list_lines ? grid_pics[0] : grid_pics[r];
+          list_path(path, sizeof(path), dir_name, grid_file[r]);
+          has = states_peek_soon(path, &count, &newest, pic, &when, 0);
+          if(has < 0 && rested && !read && !moving)
+          {
+            has = states_peek_soon(path, &count, &newest, pic, &when, 1);
+            read = 1;
+          }
+          if(has < 0)
+            continue;
+          grid_state[r] = list_lines ? -2 : has ? 1 : -1;
+          /* its facts: how many saves, and when the last one was ("4 saves", "2 h") */
+          grid_age[r][0] = 0;
+          if(!count)
+            snprintf(grid_facts[r], sizeof(grid_facts[r]), "Not played");
+          else
+          {
+            snprintf(grid_facts[r], sizeof(grid_facts[r]), "%d save%s", count, count == 1 ? "" : "s");
+            ui_when(when, (long)time(NULL), 1, grid_age[r], sizeof(grid_age[r]));
+          }
+          memcpy(v.rows[r].facts, grid_facts[r], sizeof(v.rows[r].facts));
+          memcpy(v.rows[r].age, grid_age[r], sizeof(v.rows[r].age));
+          v.rows[r].picture = grid_state[r] == 1 ? grid_pics[r] : NULL;
+          v.rows[r].looked_up = 1;
+          list_version++;
+        }
+
+    /* A name too long for its place scrolls (ui_line_text): counted from when the item was picked; 0 while
+     * the last drawing's picked name fit (ui_list_scrolls), so a list at rest isn't drawn again. */
+    if(!moving && v.picked_row >= 0)
+    {
+      if(scrolling_for != file_picked)
+      {
+        scrolling_for = file_picked;
+        scroll_from = now;
+      }
+      v.picked_ms = ui_list_scrolls ? (unsigned)((now - scroll_from) * 30 / NSPIRE_TICK_HZ) * 1000 / 30 : 0;
+    }
+    else
+      scrolling_for = -1;
   }
 
   if(!list_redraw && !memcmp(&v, &last, sizeof(v)) && last_ready == list_details.ready &&
-   !strcmp(status, last_status))
+   last_version == list_version && !strcmp(status, last_status))
     return;
   ui_list_draw(&v);
   list_redraw = 0;
   last = v;
   last_ready = list_details.ready;
+  last_version = list_version;
   snprintf(last_status, sizeof(last_status), "%s", status);
 }
 #endif
 
+int nspire_list_left_by_esc;
+/* r19: the games' grid is the top row's GAMES (the row every top-level screen has). How it opens next: 0 in the
+ * grid, its first item picked (the start); 1 with the arrows on the row, on GAMES. How it was left when it
+ * returns -1: nspire_list_nav_exit -1 (left of GAMES: the word before it), 1 (right of it: the word after), or 0
+ * with nspire_list_left_by_esc 1 (esc or the menu key on the row). */
+int nspire_list_nav;
+int nspire_list_nav_exit;
+
 s32 load_file(u8 **wildcards, u8 *result)
 {
+  nspire_audio_pause();
   DIR *current_dir;
   struct dirent *current_file;
   struct stat file_info;
   u8 current_dir_name[MAX_PATH];
-  u8 current_dir_short[81];
-  u32 current_dir_length;
   u32 total_filenames_allocated;
   u32 total_dirnames_allocated;
   u8 **file_list;
@@ -313,51 +464,79 @@ s32 load_file(u8 **wildcards, u8 *result)
   s32 return_value = 1;
   s32 current_file_selection;
   s32 current_file_scroll_value;
-  u32 current_dir_selection;
-  u32 current_dir_scroll_value;
-  s32 current_file_in_scroll;
-  u32 current_dir_in_scroll;
   u32 current_file_number, current_dir_number;
-  u32 current_column = 0;
   u32 repeat;
   u32 i;
+  int known_file = 0;
+  u32 list_read_at = 0;
   gui_action_type gui_action;
 #if defined(NSPIRE_LIBRETRO)
   s32 moving = -1;               /* the game being moved (tab), or -1 */
   s32 moving_from = 0;
   u8 **order_before = NULL;      /* the list before the move, for esc */
   char list_status[60] = "";     /* what the last key did, until the next */
-
-  /* The number keys start games here instead of moving. */
-  nspire_gui_digits_move = 0;
+  u8 *usb_folder = NULL;        /* identity, even if a real folder has this name */
+  int nav_focus = nspire_list_nav != 0;               /* r19: the arrows are on the top row */
+  int start_column = -1;
+  s32 num_items = 0;                                  /* the games and, after them, the folders */
+  /* The number keys don't start games (they are for moving around, not
+   * for loading one):
+   * here as in every menu, 8 2 5 4 6 move like the arrows
+   * (get_gui_input) and the others do nothing. */
+  /* a key stops the look-ups of files (they go on later) */
+  states_yield = keys_down_now;
+  nspire_list_nav = 0;
+  nspire_list_nav_exit = 0;
+  nspire_list_left_by_esc = 0;
+  /* (r19: without a game the row has no SAVES, whatever the menu last named: after a start that was
+   * cancelled or a game that stopped the grid still drew it) */
+  if(!gamepak_filename[0])
+  {
+    snprintf(nav_text[0], sizeof(nav_text[0]), "Settings");
+    snprintf(nav_text[1], sizeof(nav_text[1]), "Games");
+    snprintf(nav_text[2], sizeof(nav_text[2]), "Quit");
+    nav_names[0] = nav_text[0];
+    nav_names[1] = nav_text[1];
+    nav_names[2] = nav_text[2];
+    nav_count = 3;
+    nav_games = 1;
+    nav_saves = -1;
+  }
 #endif
 
   while(return_value == 1)
   {
     current_file_selection = 0;
     current_file_scroll_value = 0;
-    current_dir_selection = 0;
-    current_dir_scroll_value = 0;
-    current_file_in_scroll = 0;
-    current_dir_in_scroll = 0;
 
     total_filenames_allocated = 32;
     total_dirnames_allocated = 32;
-    file_list = (u8 **)malloc(sizeof(u8 *) * 32);
-    dir_list = (u8 **)malloc(sizeof(u8 *) * 32);
-    memset(file_list, 0, sizeof(u8 *) * 32);
-    memset(dir_list, 0, sizeof(u8 *) * 32);
-
     num_files = 0;
     num_dirs = 0;
+    current_dir = NULL;
+#if defined(NSPIRE_LIBRETRO)
+    usb_folder = NULL;
+#endif
+    file_list = (u8 **)calloc(32, sizeof(u8 *));
+    dir_list = (u8 **)calloc(32, sizeof(u8 *));
+    if(!file_list || !dir_list)
+      goto list_failed;
     chosen_file = 0;
     chosen_dir = 0;
 
+    /* Ndless returns an OS status here, while POSIX returns the buffer. */
+    current_dir_name[0] = '\0';
     getcwd(current_dir_name, MAX_PATH);
+    if(!current_dir_name[0])
+      goto list_failed;
 #if defined(NSPIRE_LIBRETRO)
     list_redraw = 1;
+    list_cache_clear();   /* a new pass: look the games up again */
 #endif
 
+#if defined(NSPIRE_LIBRETRO)
+    list_read_at = nspire_ticks();
+#endif
     current_dir = opendir(current_dir_name);
 
     do
@@ -371,15 +550,21 @@ s32 load_file(u8 **wildcards, u8 *result)
       {
         file_name = current_file->d_name;
         file_name_length = strlen(file_name);
+#if defined(NSPIRE_LIBRETRO)
+        /* A ".tns" is a file (the OS's documents are): no stat for it, a
+         * file system lookup each (~5 ms on the CX II, ~17 on the CX). */
+        known_file = file_name_length > 4 && !strcasecmp(file_name + file_name_length - 4, ".tns");
+#endif
 
-        if((stat(file_name, &file_info) >= 0) &&
+        if((known_file || stat(file_name, &file_info) >= 0) &&
          ((file_name[0] != '.') || (file_name[1] == '.')))
         {
-          if(S_ISDIR(file_info.st_mode))
+          if(!known_file && S_ISDIR(file_info.st_mode))
           {
             dir_list[num_dirs] =
              (u8 *)malloc(file_name_length + 1);
-
+            if(!dir_list[num_dirs])
+              goto list_failed;
             sprintf(dir_list[num_dirs], "%s", file_name);
 
             num_dirs++;
@@ -412,7 +597,8 @@ s32 load_file(u8 **wildcards, u8 *result)
                 {
                   file_list[num_files] =
                    (u8 *)malloc(file_name_length + 1);
-
+                  if(!file_list[num_files])
+                    goto list_failed;
                   sprintf(file_list[num_files], "%s", file_name);
 
                   num_files++;
@@ -425,8 +611,13 @@ s32 load_file(u8 **wildcards, u8 *result)
 
         if(num_files == total_filenames_allocated)
         {
-          file_list = (u8 **)realloc(file_list, sizeof(u8 *) *
-           total_filenames_allocated * 2);
+          u8 **grown;
+          if(total_filenames_allocated >= 65536)
+            goto list_failed;
+          grown = (u8 **)realloc(file_list, sizeof(u8 *) * total_filenames_allocated * 2);
+          if(!grown)
+            goto list_failed;
+          file_list = grown;
           memset(file_list + total_filenames_allocated, 0,
            sizeof(u8 *) * total_filenames_allocated);
           total_filenames_allocated *= 2;
@@ -434,170 +625,150 @@ s32 load_file(u8 **wildcards, u8 *result)
 
         if(num_dirs == total_dirnames_allocated)
         {
-          dir_list = (u8 **)realloc(dir_list, sizeof(u8 *) *
-           total_dirnames_allocated * 2);
+          u8 **grown;
+          if(total_dirnames_allocated >= 65536)
+            goto list_failed;
+          grown = (u8 **)realloc(dir_list, sizeof(u8 *) * total_dirnames_allocated * 2);
+          if(!grown)
+            goto list_failed;
+          dir_list = grown;
           memset(dir_list + total_dirnames_allocated, 0,
            sizeof(u8 *) * total_dirnames_allocated);
           total_dirnames_allocated *= 2;
         }
       }
     } while(current_file);
+#if defined(NSPIRE_LIBRETRO)
+    if(nspire_drive_enabled())
+    {
+      /* The scan grows at capacity, so one extra entry fits here. */
+      usb_folder = (u8 *)strdup(DRIVE_LABEL);
+      if(!usb_folder)
+        goto list_failed;
+      dir_list[num_dirs++] = usb_folder;
+    }
+#endif
 #ifndef NSPIRE_BUILD
     qsort((void *)file_list, num_files, sizeof(u8 *), sort_function);
     qsort((void *)dir_list, num_dirs, sizeof(u8 *), sort_function);
 #endif
-    closedir(current_dir);
+    if(current_dir)
+      closedir(current_dir);
+    current_dir = NULL;
 #if defined(NSPIRE_LIBRETRO)
     game_list_sort((char **)file_list, num_files);
     game_list_sort((char **)dir_list, num_dirs);
+    /* the way up is always the first folder, whether the file system lists
+     * ".." or not */
+    if(!num_dirs || strcmp((char *)dir_list[0], ".."))
+    {
+      u32 d;
+      for(d = 0; d < num_dirs && strcmp((char *)dir_list[d], ".."); d++)
+        ;
+      if(d == num_dirs)
+      {
+        if(num_dirs == total_dirnames_allocated)
+        {
+          u8 **grown;
+          if(total_dirnames_allocated >= 65536)
+            goto list_failed;
+          grown = (u8 **)realloc(dir_list, sizeof(u8 *) * total_dirnames_allocated * 2);
+          if(!grown)
+            goto list_failed;
+          dir_list = grown;
+          memset(dir_list + total_dirnames_allocated, 0, sizeof(u8 *) * total_dirnames_allocated);
+          total_dirnames_allocated *= 2;
+        }
+        dir_list[num_dirs] = (u8 *)malloc(3);
+        if(!dir_list[num_dirs])
+          goto list_failed;
+        strcpy((char *)dir_list[num_dirs], "..");
+        num_dirs++;
+      }
+      for(; d > 0; d--)
+      {
+        u8 *t = dir_list[d];
+        dir_list[d] = dir_list[d - 1];
+        dir_list[d - 1] = t;
+      }
+    }
     game_list_apply_order((char **)file_list, num_files, (char *)current_dir_name);
     moving = -1;
     order_before = (u8 **)malloc(sizeof(u8 *) * (num_files ? num_files : 1));
+    states_menu_note("list: folder read, sorted, ordered", nspire_ticks() - list_read_at);
 #endif
-
-    current_dir_length = strlen(current_dir_name);
-
-    if(current_dir_length > 80)
-    {
-
-#if defined(GP2X_BUILD)
-    snprintf(current_dir_short, 80,
-     "...%s", current_dir_name + current_dir_length - 77);
-#else
-    memcpy(current_dir_short, "...", 3);
-      memcpy(current_dir_short + 3,
-       current_dir_name + current_dir_length - 77, 77);
-      current_dir_short[80] = 0;
-#endif
-    }
-    else
-    {
-#if defined(GP2X_BUILD)
-      snprintf(current_dir_short, 80, "%s", current_dir_name);
-#else
-      memcpy(current_dir_short, current_dir_name,
-       current_dir_length + 1);
-#endif
-    }
 
     repeat = 1;
 
-#if defined(NSPIRE_LIBRETRO)
-    /* A folder just opened starts on its first game, if it has one. */
-    current_column = num_files == 0;
-#else
-    if(num_files == 0)
-      current_column = 1;
-#endif
+    /* r19: the grid's items are the games and, after them, the folders (this folder's, the USB drive when
+     * there is one, the way up last): no list or tab of folders (folders need no menu of their own: they are
+     * items like the games). A folder just opened starts on its first item. */
+    num_items = (s32)(num_files + num_dirs);
+    (void)start_column;
 
-#if !defined(NSPIRE_LIBRETRO)
-    clear_screen(COLOR_BG);
-#endif
   {
-    u8 print_buffer[81];
-
     while(repeat)
     {
-#if defined(NSPIRE_LIBRETRO)
+      /* the grid's rows of three, or a line an item (v) */
+      s32 cols = list_lines ? 1 : 3, page = list_lines ? UI_LIST_LINES : FILE_LIST_ROWS;
+      int on_game = current_file_selection < (s32)num_files;
+      /* the folder an item past the games is (dir_list's first is the way up: shown last) */
+      #define ITEM_DIR(k) (((u32)(k) - num_files + 1) % num_dirs)
+
       update_at_vblank();
       list_draw(file_list, num_files, (const char *const *)dir_list, num_dirs,
-       (char *)current_dir_name, current_column, current_file_selection,
-       current_file_scroll_value, current_dir_selection, current_dir_scroll_value,
-       moving >= 0, list_status);
-#else
-      flip_screen();
-#ifdef NSPIRE_BUILD
-	  update_at_vblank();
-#endif
-	  
-#ifdef NSPIRE_BUILD
-	clear_screen(COLOR_BG);
-#endif
+       (char *)current_dir_name, current_file_selection, current_file_scroll_value,
+       moving >= 0, list_status, nav_focus);
 
-      print_string(current_dir_short, COLOR_ACTIVE_ITEM, COLOR_BG, 0, 0);
-#ifdef GP2X_BUILD
-      print_string("Press X to return to the main menu.",
-       COLOR_HELP_TEXT, COLOR_BG, 20, 220);
-#elif defined(NSPIRE_BUILD)
-	  print_string("Press menu to return to the main menu.",
-       COLOR_HELP_TEXT, COLOR_BG, 20, 220);
-#else
-      print_string("Press X to return to the main menu.",
-       COLOR_HELP_TEXT, COLOR_BG, 20, 260);
-#endif
-
-      for(i = 0, current_file_number = i + current_file_scroll_value;
-       i < FILE_LIST_ROWS; i++, current_file_number++)
       {
-        if(current_file_number < num_files)
-        {
-          if((current_file_number == current_file_selection) &&
-           (current_column == 0))
-          {
-            print_string(file_list[current_file_number], COLOR_ACTIVE_ITEM,
-             COLOR_BG, FILE_LIST_POSITION, ((i + 1) * 10));
-          }
-          else
-          {
-            print_string(file_list[current_file_number], COLOR_INACTIVE_ITEM,
-             COLOR_BG, FILE_LIST_POSITION, ((i + 1) * 10));
-          }
-        }
+        /* UI17: s (the picked game's saves) and v (the grid or the lines) are the list's (u when USB drive ready) */
+        static const unsigned char list_keys[] = { KEY_S, KEY_V, 0 };
+        static const unsigned char list_keys_usb[] = { KEY_S, KEY_V, KEY_U, 0 };
+        nspire_gui_own_keys = nav_focus ? NULL : nspire_drive_enabled() ? list_keys_usb : list_keys;
+        gui_action = get_gui_input();
+        nspire_gui_own_keys = NULL;
       }
 
-      for(i = 0, current_dir_number = i + current_dir_scroll_value;
-       i < FILE_LIST_ROWS; i++, current_dir_number++)
       {
-        if(current_dir_number < num_dirs)
-        {
-          if((current_dir_number == current_dir_selection) &&
-           (current_column == 1))
-          {
-            print_string(dir_list[current_dir_number], COLOR_ACTIVE_ITEM,
-             COLOR_BG, DIR_LIST_POSITION, ((i + 1) * 10));
-          }
-          else
-          {
-            print_string(dir_list[current_dir_number], COLOR_INACTIVE_ITEM,
-             COLOR_BG, DIR_LIST_POSITION, ((i + 1) * 10));
-          }
-        }
-      }
-#endif
+        int tab = !nav_focus && on_game && key_pressed(KEY_TAB);
+        int usb_key = !nav_focus && nspire_drive_enabled() && key_pressed(KEY_U);
+        int view_key = !nav_focus && key_pressed(KEY_V), saves_key = !nav_focus && on_game && key_pressed(KEY_S);
 
-      gui_action = get_gui_input();
-
-#if defined(NSPIRE_LIBRETRO)
-      {
-        s32 digit = nspire_digit_pressed();
-        int tab = key_pressed(KEY_TAB);
-
-        if(gui_action != CURSOR_NONE || digit >= 0 || tab)
+        if(gui_action != CURSOR_NONE || tab || usb_key || view_key || saves_key)
           list_status[0] = 0;
 
         if(moving >= 0)
         {
-          /* Up/down carry the game (the selection follows it below), enter
-           * or tab puts it there, esc (or menu) puts it back. */
+          /* Arrows carry the game among the games, enter or tab puts it
+           * there, esc (or menu) puts it back. */
           if(tab)
             gui_action = CURSOR_SELECT;
           switch(gui_action)
           {
+            case CURSOR_LEFT:
+            case CURSOR_RIGHT:
             case CURSOR_UP:
-              if(current_file_selection > 0)
-                game_list_move((char **)file_list, num_files, current_file_selection,
-                 current_file_selection - 1);
-              else
-                gui_action = CURSOR_NONE;
-              break;
-
             case CURSOR_DOWN:
-              if(current_file_selection < (s32)num_files - 1)
-                game_list_move((char **)file_list, num_files, current_file_selection,
-                 current_file_selection + 1);
-              else
-                gui_action = CURSOR_NONE;
+            {
+              s32 delta = gui_action == CURSOR_LEFT ? -1 :
+                          gui_action == CURSOR_RIGHT ? 1 :
+                          gui_action == CURSOR_UP ? -cols : cols;
+              s32 target = (s32)current_file_selection + delta;
+              if(target >= 0 && target < (s32)num_files)
+              {
+                game_list_move((char **)file_list, num_files,
+                 current_file_selection, target);
+                current_file_selection = target;
+                while(current_file_selection < current_file_scroll_value)
+                  current_file_scroll_value -= cols;
+                while(current_file_selection >= current_file_scroll_value + page)
+                  current_file_scroll_value += cols;
+                if(current_file_scroll_value < 0)
+                  current_file_scroll_value = 0;
+              }
+              gui_action = CURSOR_NONE;
               break;
+            }
 
             case CURSOR_SELECT:
               if(!game_list_save_order((char **)file_list, num_files,
@@ -611,15 +782,14 @@ s32 load_file(u8 **wildcards, u8 *result)
             case CURSOR_EXIT:
               memcpy(file_list, order_before, sizeof(u8 *) * num_files);
               current_file_selection = moving_from;
-              /* Keep it on the screen. */
+              /* Keep it on the screen, the grid's rows where they always are (a multiple of 3 first, or the
+               * games would change columns). */
               if(current_file_selection < current_file_scroll_value)
-                current_file_scroll_value = current_file_selection;
-              else if(current_file_selection >= current_file_scroll_value + FILE_LIST_ROWS)
-                current_file_scroll_value = current_file_selection - FILE_LIST_ROWS + 1;
-              current_file_in_scroll = current_file_selection - current_file_scroll_value;
+                current_file_scroll_value = current_file_selection / cols * cols;
+              else if(current_file_selection >= current_file_scroll_value + page)
+                current_file_scroll_value = current_file_selection / cols * cols - (page - cols);
               moving = -1;
-              if(gui_action == CURSOR_BACK)
-                gui_action = CURSOR_NONE;
+              gui_action = CURSOR_NONE;
               break;
 
             default:
@@ -627,13 +797,49 @@ s32 load_file(u8 **wildcards, u8 *result)
               break;
           }
         }
-        else if(digit >= 0 && digit < (s32)num_files)
+        else if(view_key)
         {
-          current_file_selection = digit;
-          current_column = 0;
-          gui_action = CURSOR_SELECT;
+          /* UI17: the grid, or a line an item; the picked one stays picked, on the screen */
+          list_lines = !list_lines;
+          cols = list_lines ? 1 : 3;
+          page = list_lines ? UI_LIST_LINES : FILE_LIST_ROWS;
+          current_file_scroll_value = list_lines ? current_file_selection - page / 2 :
+           current_file_selection / cols * cols;
+          if(current_file_scroll_value + page > num_items)
+            current_file_scroll_value = (num_items - 1) / cols * cols + cols - page;
+          if(current_file_scroll_value < 0)
+            current_file_scroll_value = 0;
+          list_cache_clear();
+          list_redraw = 1;
+          gui_action = CURSOR_NONE;
         }
-        else if(tab && current_column == 0 && num_files > 1 && order_before)
+        else if(saves_key)
+        {
+          /* UI17: the picked game's Saves place; a state picked there starts the game from it */
+          char path[MAX_PATH + 256];
+          int slot = -1, on_drive = 0;
+          list_path(path, sizeof(path), (char *)current_dir_name, (char *)file_list[current_file_selection]);
+          if(nspire_saves_place(path, &slot, &on_drive))
+          {
+            repeat = 0;
+            return_value = 0;
+            strcpy(result, file_list[current_file_selection]);
+            nspire_skip_state_load = 0;
+            nspire_start_slot = slot;
+            nspire_start_slot_on_drive = on_drive;
+          }
+          list_cache_clear();   /* (its saves may have changed) */
+          list_redraw = 1;
+          gui_action = CURSOR_NONE;
+        }
+        else if(usb_key)
+        {
+          repeat = 0;
+          if(nspire_drive_browser((char *)result, 512))
+            return_value = 0;
+          gui_action = CURSOR_NONE;
+        }
+        else if(tab && num_files > 1 && order_before)
         {
           if(key_down(KEY_SHIFT))
           {
@@ -648,198 +854,155 @@ s32 load_file(u8 **wildcards, u8 *result)
           }
         }
       }
-#endif
+
+      /* r19: the arrows on the top row: left and right along it (GAMES is this grid; past it the grid is left
+       * for the word before or after), down or enter into the items, esc or the menu key out (to the game, or
+       * to Quit: menu()) */
+      if(nav_focus)
+      {
+        switch(gui_action)
+        {
+          case CURSOR_LEFT:
+          case CURSOR_RIGHT:
+            nspire_list_nav_exit = gui_action == CURSOR_LEFT ? -1 : 1;
+            return_value = -1;
+            repeat = 0;
+            break;
+
+          case CURSOR_DOWN:
+          case CURSOR_SELECT:
+            if(num_items)
+              nav_focus = 0;
+            break;
+
+          case CURSOR_BACK:
+          case CURSOR_EXIT:
+            nspire_list_left_by_esc = 1;
+            return_value = -1;
+            repeat = 0;
+            break;
+
+          default:
+            break;
+        }
+        continue;
+      }
 
       switch(gui_action)
       {
         case CURSOR_DOWN:
-          if(current_column == 0)
+          if(num_items == 0)
+            break;
+          /* the item under it; when the row under it is shorter, that row's last item; from the last row,
+           * the first row's item in the same column */
+          if((current_file_selection / cols + 1) * cols < num_items)
           {
-            if(current_file_selection < (num_files - 1))
-            {
-              current_file_selection++;
-              if(current_file_in_scroll == (FILE_LIST_ROWS - 1))
-              {
-                clear_screen(COLOR_BG);
-                current_file_scroll_value++;
-              }
-              else
-              {
-                current_file_in_scroll++;
-              }
-            }
-            else
-            {
-              clear_screen(COLOR_BG);
-              current_file_selection = 0;
-              current_file_scroll_value = 0;
-              current_file_in_scroll = 0;
-            }
+            current_file_selection += cols;
+            if(current_file_selection > num_items - 1)
+              current_file_selection = num_items - 1;
+            if(current_file_selection >= current_file_scroll_value + page)
+              current_file_scroll_value += cols;
           }
           else
           {
-            if(current_dir_selection < (num_dirs - 1))
-            {
-              current_dir_selection++;
-              if(current_dir_in_scroll == (FILE_LIST_ROWS - 1))
-              {
-                clear_screen(COLOR_BG);
-                current_dir_scroll_value++;
-              }
-              else
-              {
-                current_dir_in_scroll++;
-              }
-            }
+            current_file_selection %= cols;
+            current_file_scroll_value = 0;
           }
-
           break;
 
         case CURSOR_R:
-          if (current_column != 0)
+          if(num_items == 0)
             break;
-          clear_screen(COLOR_BG);
-	  current_file_selection += FILE_LIST_ROWS;
-          if (current_file_selection > num_files - 1)
-            current_file_selection = num_files - 1;
-          current_file_scroll_value = current_file_selection - FILE_LIST_ROWS / 2;
-          if (current_file_scroll_value < 0)
-          {
+          current_file_selection += page;
+          if(current_file_selection > num_items - 1)
+            current_file_selection = num_items - 1;
+          current_file_scroll_value = (current_file_selection / cols) * cols;
+          /* the screen full where the list ends */
+          if(current_file_scroll_value + page > num_items)
+            current_file_scroll_value = (num_items - 1) / cols * cols + cols - page;
+          if(current_file_scroll_value < 0)
             current_file_scroll_value = 0;
-            current_file_in_scroll = current_file_selection;
-          }
-          else
-          {
-            current_file_in_scroll = FILE_LIST_ROWS / 2;
-          }
           break;
 
         case CURSOR_UP:
-          if(current_column == 0)
+          if(current_file_selection >= cols)
           {
-            if(current_file_selection)
-            {
-              current_file_selection--;
-              if(current_file_in_scroll == 0)
-              {
-                clear_screen(COLOR_BG);
-                current_file_scroll_value--;
-              }
-              else
-              {
-                current_file_in_scroll--;
-              }
-            }
-            else
-            {
-              clear_screen(COLOR_BG);
-              current_file_selection = num_files - 1;
-              current_file_in_scroll = FILE_LIST_ROWS - 1;
-              if (current_file_in_scroll > num_files - 1)
-                current_file_in_scroll = num_files - 1;
-              current_file_scroll_value = num_files - FILE_LIST_ROWS;
-              if (current_file_scroll_value < 0)
-                current_file_scroll_value = 0;
-            }
+            current_file_selection -= cols;
+            if(current_file_selection < current_file_scroll_value)
+              current_file_scroll_value -= cols;
+            if(current_file_scroll_value < 0)
+              current_file_scroll_value = 0;
           }
           else
-          {
-            if(current_dir_selection)
-            {
-              current_dir_selection--;
-              if(current_dir_in_scroll == 0)
-              {
-                clear_screen(COLOR_BG);
-                current_dir_scroll_value--;
-              }
-              else
-              {
-                current_dir_in_scroll--;
-              }
-            }
-          }
+            nav_focus = 1;   /* up from the first row: the top row */
           break;
 
         case CURSOR_L:
-          if (current_column != 0)
+          if(num_items == 0)
             break;
-          clear_screen(COLOR_BG);
-	  current_file_selection -= FILE_LIST_ROWS;
-          if (current_file_selection < 0)
+          current_file_selection -= page;
+          if(current_file_selection < 0)
             current_file_selection = 0;
-          current_file_scroll_value = current_file_selection - FILE_LIST_ROWS / 2;
-          if (current_file_scroll_value < 0)
-          {
-            current_file_scroll_value = 0;
-            current_file_in_scroll = current_file_selection;
-          }
-          else
-          {
-            current_file_in_scroll = FILE_LIST_ROWS / 2;
-          }
+          current_file_scroll_value = (current_file_selection / cols) * cols;
           break;
 
-         case CURSOR_RIGHT:
-          if(current_column == 0)
-          {
-            if(num_dirs != 0)
-              current_column = 1;
-          }
+        case CURSOR_RIGHT:
+          if(current_file_selection % cols < cols - 1 && current_file_selection + 1 < num_items)
+            current_file_selection++;
           break;
 
         case CURSOR_LEFT:
-          if(current_column == 1)
-          {
-            if(num_files != 0)
-              current_column = 0;
-          }
+          if(current_file_selection % cols > 0)
+            current_file_selection--;
           break;
 
         case CURSOR_SELECT:
-          if(current_column == 1)
+          if(num_items == 0)
+            break;
+          if(!on_game)
           {
+            /* a folder: opened (the USB drive: its browser) */
+            u8 *dir = dir_list[ITEM_DIR(current_file_selection)];
             repeat = 0;
-            chdir(dir_list[current_dir_selection]);
+            if(dir == usb_folder)
+            {
+              /* All load_file callers provide a 512-byte path buffer. */
+              if(nspire_drive_browser((char *)result, 512))
+                return_value = 0;
+              break;
+            }
+            chdir(dir);
           }
           else
           {
-            if(num_files != 0)
-            {
-              repeat = 0;
-              return_value = 0;
-              strcpy(result, file_list[current_file_selection]);
-#if defined(NSPIRE_LIBRETRO)
-              nspire_skip_state_load = key_down(KEY_SHIFT);
-#endif
-            }
+            repeat = 0;
+            return_value = 0;
+            strcpy(result, file_list[current_file_selection]);
+            nspire_skip_state_load = key_down(KEY_SHIFT);
           }
           break;
 
         case CURSOR_BACK:
-#ifdef PSP_BUILD
-          if(!strcmp(current_dir_name, "ms0:/PSP"))
-            break;
-#endif
-#ifdef NSPIRE_BUILD
-		  //if(!strcmp(current_dir_name, "\\documents\\"))
-			//break;
-#endif
-          repeat = 0;
-          chdir("..");
+        case CURSOR_EXIT:
+          /* r19: esc (and the menu key) go back a step: to the top row */
+          nav_focus = 1;
           break;
 
-        case CURSOR_EXIT:
-          return_value = -1;
-          repeat = 0;
+        default:
           break;
       }
-#if defined(NSPIRE_LIBRETRO)
       if(moving >= 0)
         moving = current_file_selection;
-#endif
+      #undef ITEM_DIR
     }
   }
 
+    goto list_cleanup;
+list_failed:
+    return_value = -1;
+    if(current_dir)
+      closedir(current_dir);
+list_cleanup:
     for(i = 0; i < num_files; i++)
     {
       free(file_list[i]);
@@ -857,11 +1020,6 @@ s32 load_file(u8 **wildcards, u8 *result)
     free(dir_list);
   }
 
-  clear_screen(COLOR_BG);
-#if defined(NSPIRE_LIBRETRO)
-  nspire_gui_digits_move = 1;
-#endif
-
   return return_value;
 }
 
@@ -870,9 +1028,7 @@ typedef enum
   NUMBER_SELECTION_OPTION = 0x01,
   STRING_SELECTION_OPTION = 0x02,
   SUBMENU_OPTION          = 0x04,
-  ACTION_OPTION           = 0x08,
-  KEY_SELECTION_OPTION    = 0x10,
-  KEY_BINDING_OPTION      = 0x20   /* Nspire: an action's two key bindings */
+  ACTION_OPTION           = 0x08
 } menu_option_type_enum;
 
 struct _menu_type
@@ -909,77 +1065,7 @@ typedef struct _menu_type menu_type;
     sizeof(name##_options) / sizeof(menu_option_type)                         \
   }                                                                           \
 
-#define gamepad_config_option(display_string, number)                         \
-{                                                                             \
-  NULL,                                                                       \
-  menu_fix_gamepad_help,                                                      \
-  NULL,                                                                       \
-  display_string ": %s",                                                      \
-  gamepad_config_buttons,                                                     \
-  gamepad_config_map + gamepad_config_line_to_button[number],                 \
-  sizeof(gamepad_config_buttons) / sizeof(gamepad_config_buttons[0]),         \
-  gamepad_help[gamepad_config_map[                                            \
-   gamepad_config_line_to_button[number]]],                                   \
-  number,                                                                     \
-  STRING_SELECTION_OPTION                                                     \
-}                                                                             \
-
-#define analog_config_option(display_string, number)                          \
-{                                                                             \
-  NULL,                                                                       \
-  menu_fix_gamepad_help,                                                      \
-  NULL,                                                                       \
-  display_string ": %s",                                                      \
-  gamepad_config_buttons,                                                     \
-  gamepad_config_map + number + 12,                                           \
-  sizeof(gamepad_config_buttons) / sizeof(gamepad_config_buttons[0]),         \
-  gamepad_help[gamepad_config_map[number + 12]],                              \
-  number + 2,                                                                 \
-  STRING_SELECTION_OPTION                                                     \
-}                                                                             \
-
-#ifdef NSPIRE_BUILD
-/* A line of "Configure input": an action (in num_options) and its two key
- * bindings (nspire_keys.h). */
-#define binding_option(action, line_number)                                   \
-{                                                                             \
-  NULL, NULL, NULL, NULL, NULL, NULL, action,                                 \
-  "Enter picks the line; left/right: key 1 or 2; enter\n"                     \
-  "sets it (hold a key and press another for two). del: clear.",             \
-  line_number, KEY_BINDING_OPTION                                             \
-}
-
-/* The main menu's slot lines. */
-#if defined(NSPIRE_LIBRETRO)
-#define SAVE_SLOT_LINE 1
-#define LOAD_SLOT_LINE 2
-#else
-#define LOAD_SLOT_LINE 3
-#define SAVE_SLOT_LINE 4
-#endif
-#endif
-
-#if defined(NSPIRE_LIBRETRO)
 #define MENU_SLOTS STATE_SLOTS
-#else
-#define MENU_SLOTS 10
-#define LOAD_SLOT_LINE 3
-#define SAVE_SLOT_LINE 4
-#endif
-  
-#define cheat_option(number)                                                  \
-{                                                                             \
-  NULL,                                                                       \
-  NULL,                                                                       \
-  NULL,                                                                       \
-  cheat_format_str[number],                                                   \
-  enable_disable_options,                                                     \
-  &(cheats[number].cheat_active),                                             \
-  2,                                                                          \
-  "Activate/deactivate this cheat code.",                                     \
-  number,                                                                     \
-  STRING_SELECTION_OPTION                                                     \
-}                                                                             \
 
 #define action_option(action_function, passive_function, display_string,      \
  help_string, line_number)                                                    \
@@ -1134,7 +1220,15 @@ s32 save_game_config_file()
 
 s32 save_config_file()
 {
+  nspire_usb_quiet_settings_done();   /* (r19-quiet: one that waited is written now) */
   return nspire_config_save();
+}
+
+/* (r19-quiet) the band's word while a menu's act waits for the USB tree (nspire_usbquiet.c) */
+void nspire_usb_quiet_band(const char *text)
+{
+  ui_footer_status(text, UI_TEXT);
+  ui_present();
 }
 
 #else
@@ -1330,7 +1424,8 @@ s32 load_config_file()
     // Sanity check: file sizes by feature growth:
     // 96 = +BIOS, 112 = +frameskip, 124 = +emulator options, 128 = +ROM buffer size,
     // 132 = +LCD cache mode, 136 = +FPS overlay, 140 = +GBA blend skip, 144 = +dynarec SMC policy,
-    // 148 = legacy (extra u32 for removed RAM block reuse option; ignored), 152 = +video renderer.
+    // 148 = legacy (extra u32 for removed RAM block reuse option; ignored), 152 = +video renderer
+    // (removed since: its word is read as nothing and written as 0).
     if(file_size == 92
 #if defined(NSPIRE_LIBRETRO)
      || file_size == 96
@@ -1462,10 +1557,9 @@ s32 load_config_file()
         nspire_dynarec_ram_policy = file_options[35] % 2;
       else
         nspire_dynarec_ram_policy = 0;
-      if (words >= 37)
-        nspire_video_renderer_choice = file_options[36] % 2;
-      else
-        nspire_video_renderer_choice = 0;
+      /* word 36 was the renderer (1 = legacy), which ignored blending Off */
+      if (words >= 37 && file_options[36] == 1)
+        nspire_gba_blend_off = 0;
       nspire_clamp_rom_buffer_size();
       nspire_emulator_options_apply();
 #endif
@@ -1590,7 +1684,7 @@ s32 save_config_file()
     file_options[33] = nspire_fps_overlay % 2;
     file_options[34] = nspire_gba_blend_off % 2;
     file_options[35] = nspire_dynarec_ram_policy % 2;
-    file_options[36] = nspire_video_renderer_choice % 2;
+    file_options[36] = 0;   /* reserved: the video renderer choice (removed) */
     file_write(config_file, file_options, 37 * sizeof(u32));
 #else
     file_write_array(config_file, file_options);
@@ -1605,213 +1699,49 @@ s32 save_config_file()
 }
 #endif
 
-typedef enum
-{
-  MAIN_MENU,
-  GAMEPAD_MENU,
-  SAVESTATE_MENU,
-  FRAMESKIP_MENU,
-  CHEAT_MENU
-} menu_enum;
-
 u32 savestate_slot = 0;
-
-void get_savestate_snapshot(u8 *savestate_filename)
-{
-#ifdef NSPIRE_BUILD
-  FILE *fp = fopen((char *)savestate_filename, "rb");
-
-  if (fp)
-  {
-    fclose(fp);
-    print_string("Savestate present in this slot.     ", COLOR_HELP_TEXT,
-     COLOR_BG, 10, 40);
-  }
-  else
-    print_string("No savestate in this slot.          ", COLOR_HELP_TEXT,
-     COLOR_BG, 10, 40);
-#else
-  static u16 snapshot_buffer[240 * 160];
-  u8 savestate_timestamp_string[80];
-
-  file_open(savestate_file, savestate_filename, read);
-
-  if(file_check_valid(savestate_file))
-  {
-    u8 weekday_strings[7][11] =
-    {
-      "Sunday", "Monday", "Tuesday", "Wednesday",
-      "Thursday", "Friday", "Saturday"
-    };
-    time_t savestate_time_flat;
-    struct tm *current_time;
-    file_read_array(savestate_file, snapshot_buffer);
-    file_read_variable(savestate_file, savestate_time_flat);
-
-    file_close(savestate_file);
-
-    current_time = localtime(&savestate_time_flat);
-    sprintf(savestate_timestamp_string,
-     "%s  %02d/%02d/%04d  %02d:%02d:%02d                ",
-     weekday_strings[current_time->tm_wday], current_time->tm_mon + 1,
-     current_time->tm_mday, current_time->tm_year + 1900,
-     current_time->tm_hour, current_time->tm_min, current_time->tm_sec);
-
-    savestate_timestamp_string[40] = 0;
-    print_string(savestate_timestamp_string, COLOR_HELP_TEXT, COLOR_BG,
-     10, 40);
-  }
-  else
-  {
-    memset(snapshot_buffer, 0, 240 * 160 * 2);
-    print_string_ext("No savestate exists for this slot.",
-     0xFFFF, 0x0000, 15, 75, snapshot_buffer, 240, 0, 0, FONT_HEIGHT);
-    print_string("---------- --/--/---- --:--:--          ", COLOR_HELP_TEXT,
-     COLOR_BG, 10, 40);
-  }
-
-#if !defined(GP2X_BUILD) && !defined(NSPIRE_BUILD)
-  blit_to_screen(snapshot_buffer, 240, 160, 230, 40);
-#endif
-#endif
-}
-
-void get_savestate_filename(u32 slot, u8 *name_buffer)
-{
-  get_savestate_filename_noshot(slot, name_buffer);
-  get_savestate_snapshot(name_buffer);
-}
-
-void get_savestate_filename_noshot(u32 slot, u8 *name_buffer)
-{
-#if defined(NSPIRE_LIBRETRO)
-  states_file_name((int)slot, (char *)name_buffer, 512);
-#else
-  u8 savestate_ext[16];
-#ifdef NSPIRE_BUILD
-  sprintf(savestate_ext, "%d.svs.tns", slot);
-#else
-  sprintf(savestate_ext, "%d.svs", slot);
-#endif
-  change_ext(gamepak_filename, name_buffer, savestate_ext);
-#endif
-}
-
-#ifdef PSP_BUILD
-  void _flush_cache()
-  {
-    invalidate_all_cache();
-  }
-#endif
 
 u32 menu(u16 *original_screen)
 {
-  u8 print_buffer[81];
+  nspire_audio_pause();
   u32 clock_speed_number;
-  u32 _current_option = 0;
   gui_action_type gui_action;
-  menu_enum _current_menu = MAIN_MENU;
   u32 i;
   u32 repeat = 1;
   u32 return_value = 0;
   u32 first_load = 0;
-  u8 savestate_ext[16];
-  u8 current_savestate_filename[512];
-  u8 line_buffer[80];
-  u8 cheat_format_str[10][41];
+  u32 opened_at = nspire_ticks();   /* for the timing file: the menu's opening, to its first picture */
 
   menu_type *current_menu;
   menu_option_type *current_option;
-  menu_option_type *display_option;
   u32 current_option_num;
 
   auto void choose_menu();
-  auto void clear_help();
+#if defined(NSPIRE_LIBRETRO)
+  auto void nav_publish();
+  auto void list_left();
+  auto void load_picked(int slot, int on_drive);
+  auto void saves_place_after();
+  /* r19: the paused game's saves (the top row's SAVES) open with the arrows on the row (1), or in its tiles (0:
+   * as the menu opens, on Resume; 2: on the tile they were last left on) */
+  int saves_nav = 0;
+  /* r16: where the menu's saves and loads go (nspire_places.h): the calculator, or a USB drive: the place the
+   * saves' tiles last showed */
+  int place = PLACE_CALCULATOR;
+#endif
 
 #ifdef NSPIRE_BUILD
-  u32 key_column = 0;          /* the key picked with left/right on key lines */
-#if defined(NSPIRE_LIBRETRO)
-  /* On the settings pages left/right turn the pages; enter picks a line to
-   * change (then left/right change it, enter keeps it, esc puts it back) */
+  /* On the settings pages enter picks a line to change (then left/right
+   * change it, enter keeps it, esc puts it back) */
   int editing = 0;
+  int menu_redraw = 1;         /* the menu is drawn again (what it shows may have changed) */
   u32 edit_from = 0;           /* the value when it was picked, for esc */
-#endif
-  u32 current_option_y = 0;
   char menu_status[80] = "";   /* what the last action did */
-  u8 *settings_for_options[] = { "all games", "this game only" };
+  u8 *autosave_options[AUTOSAVE_CHOICES];
 
-  void menu_reset_keys()
-  {
-    keys_set_defaults(key_bindings);
-    snprintf(menu_status, sizeof(menu_status), "Keys reset to gpSP's defaults.");
-  }
-
-  menu_option_type gamepad_config_options[] =
-  {
-    binding_option(ACTION_UP, 0),
-    binding_option(ACTION_DOWN, 1),
-    binding_option(ACTION_LEFT, 2),
-    binding_option(ACTION_RIGHT, 3),
-    binding_option(ACTION_A, 4),
-    binding_option(ACTION_B, 5),
-    binding_option(ACTION_L, 6),
-    binding_option(ACTION_R, 7),
-    binding_option(ACTION_START, 8),
-    binding_option(ACTION_SELECT, 9),
-    binding_option(ACTION_MENU, 10),
-    binding_option(ACTION_FAST_FORWARD, 11),
-    binding_option(ACTION_LOAD_STATE, 12),
-    binding_option(ACTION_SAVE_STATE, 13),
-    binding_option(ACTION_QUIT, 14),
-    binding_option(ACTION_LOAD_NEWEST, 15),
-    binding_option(ACTION_NEXT_SLOT, 16),
-    binding_option(ACTION_PREVIOUS_SLOT, 17),
-    binding_option(ACTION_SHOW_FPS, 18),
-    binding_option(ACTION_RESTART, 19),
-    binding_option(ACTION_BRIGHTER, 20),
-    binding_option(ACTION_DIMMER, 21),
-    string_selection_option(nspire_config_keys_for_changed, "Keys for",
-     settings_for_options, &nspire_keys_for, 2,
-     "All games, or this game only: the game keeps its\n"
-     "own keys.", 23),
-    action_option(menu_reset_keys, NULL, "Reset keys to defaults",
-     "8 5 4 6, del A, var B, scratch L, doc R, shift\n"
-     "Start, ctrl Select, menu, F, L, S, Q, + and -.", 24),
-    submenu_option(NULL, "Back", "Return to the main menu.", 26)
-  };
-
-
-  menu_option_type analog_config_options[] =
-  {
-    submenu_option(NULL, "Back", "Return to the main menu.", 11)
-  };
+  for (i = 0; i < AUTOSAVE_CHOICES; i++)
+    autosave_options[i] = (u8 *)nspire_autosave_names[i];
 #endif
-  
-  u8 *gamepad_help[] =
-  {
-    "Up button on GBA d-pad.",
-    "Down button on GBA d-pad.",
-    "Left button on GBA d-pad.",
-    "Right button on GBA d-pad.",
-    "A button on GBA.",
-    "B button on GBA.",
-    "Left shoulder button on GBA.",
-    "Right shoulder button on GBA.",
-    "Start button on GBA.",
-    "Select button on GBA.",
-    "Brings up the options menu.",
-    "Toggles fastforward on/off.",
-    "Loads the game state from the current slot.",
-    "Saves the game state to the current slot.",
-    "Rapidly press/release the A button on GBA.",
-    "Rapidly press/release the B button on GBA.",
-    "Rapidly press/release the L shoulder on GBA.",
-    "Rapidly press/release the R shoulder on GBA.",
-    "Increases the volume.",
-    "Decreases the volume.",
-    "Displays virtual/drawn frames per second.",
-    "Does nothing."
-  };
 
   void menu_update_clock()
   {
@@ -1830,8 +1760,47 @@ u32 menu(u16 *original_screen)
      repeat = 0;
   }
 
+  /* A message over the menu: what went wrong and what to do, one OK. */
+  void tell(const char *title, const char *text)
+  {
+    struct ui_dialog_view d;
+    memset(&d, 0, sizeof(d));
+    d.title = title;
+    d.text = text;
+    d.first = "OK";
+    d.warn = 1;
+    nspire_link_log("menu: told \"%s\": %s", title, text);   /* (the tests read what the menus said) */
+    nspire_ask(&d, NULL, NULL);
+    menu_redraw = 1;
+  }
+
+  /* A question over the menu, the safe answer first: 1 when the second
+   * (a red one if it destroys something) was picked. */
+  int ask(const char *title, const char *text, const char *first, const char *second)
+  {
+    struct ui_dialog_view d;
+    int answer;
+    memset(&d, 0, sizeof(d));
+    d.title = title;
+    d.text = text;
+    d.first = first;
+    d.second = second;
+    d.destructive = 1;
+    answer = nspire_ask(&d, NULL, NULL);
+    menu_redraw = 1;
+    return answer == 1;
+  }
+
+  /* Quit asks nothing (no extra step on the way out). A game
+   * that is open is saved first when Save when I quit is on (it is, unless
+   * the player turned it off), and left as it is when it is off. */
+  void nspire_show_closing(void);
+
   void menu_quit()
   {
+    nspire_show_closing();
+    if(!first_load)
+      nspire_exit_save = 0;   /* as Save when I quit says (nspire_leave_game) */
     menu_get_clock_speed();
 #if defined(NSPIRE_LIBRETRO)
     if(!first_load)
@@ -1841,29 +1810,68 @@ u32 menu(u16 *original_screen)
     quit();
   }
 
+  /* r19: Games and Folders are the list (load_file), under the same row of tabs: opened with the arrows on
+   * the row (nspire_list_nav), left for the tab before or after, or by esc (list_left). */
   void menu_load()
   {
-#ifdef NSPIRE_BUILD
-	u8 *file_ext[] = { ".gba.tns", ".gbz.tns", ".zip.tns", NULL };
-#else
-	u8 *file_ext[] = { ".gba", ".bin", ".zip", NULL };
-#endif
+    u8 *file_ext[] = { ".gba.tns", ".gbz.tns", ".zip.tns", NULL };
     u8 load_filename[512];
-#if defined(NSPIRE_LIBRETRO)
+
+    nav_publish();
+    nspire_list_nav = 1;
     if(load_file(file_ext, load_filename) != -1)
     {
+      int started;
+#if defined(NSPIRE_LIBRETRO)
+      /* UI17: a state of the paused game itself picked in the store's Saves: loaded in place, as Load does (no
+       * leaving: Save when I quit would write over the picked slot first) */
+      if(!first_load && nspire_start_slot >= 0)
+      {
+        char cwd[MAX_PATH], path[MAX_PATH + 256];
+        const char *f = (const char *)load_filename;
+        cwd[0] = 0;
+        /* (a whole path already: a drive's "usb:/...", or one from the root, as the start keeps it) */
+        if(nspire_drive_path(f) || f[0] == '/' || f[0] == '\\' || (f[0] && f[1] == ':'))
+          snprintf(path, sizeof(path), "%s", f);
+        else
+        {
+          getcwd(cwd, sizeof(cwd));
+          list_path(path, sizeof(path), cwd, f);
+        }
+        if(nspire_same_rom_path(path, (const char *)gamepak_filename))
+        {
+          int slot = nspire_start_slot, on_drive = nspire_start_slot_on_drive;
+          nspire_start_slot = -1;
+          place = on_drive ? PLACE_DRIVE : PLACE_CALCULATOR;
+          load_picked(slot, on_drive);
+          if(repeat)
+            saves_place_after();
+          return;
+        }
+      }
+#endif
       if(!first_load)
         nspire_leave_game();
-      if(!nspire_start_game((char *)load_filename))
+      started = nspire_start_game((char *)load_filename);
+      /* Q cancelled it: the list again (the last game is closed) */
+      while(!started && nspire_start_cancelled)
       {
-        /* It said why. The last game is closed: the menu is without one. */
+        gamepak_filename[0] = 0;
+        first_load = 1;
+        if(load_file(file_ext, load_filename) == -1)
+          break;
+        started = nspire_start_game((char *)load_filename);
+      }
+      if(!started)
+      {
+        /* It said why (or the list was left after a cancel). The last game
+         * is closed: the menu is without one. */
         gamepak_filename[0] = 0;
         first_load = 1;
         ui_backdrop_clear();
-        memset(original_screen, 0x00, 240 * 160 * 2);
-        print_string_ext("No game loaded yet.", 0xFFFF, 0x0000,
-         60, 75, original_screen, 240, 0, 0, FONT_HEIGHT);
         choose_menu(current_menu);
+        if(nspire_list_nav_exit || nspire_list_left_by_esc)
+          list_left();
         return;
       }
       first_load = 0;
@@ -1873,103 +1881,44 @@ u32 menu(u16 *original_screen)
     }
     else
     {
-      choose_menu(current_menu);
+#if defined(NSPIRE_LIBRETRO)
+      if(!first_load)
+        saves_place_after();   /* (the store's Saves may have changed the paused game's) */
+#endif
+      list_left();
     }
-#else
-    save_game_config_file();
-#if defined(NSPIRE_LIBRETRO)
-    nspire_apply_bios();
-#endif
-    if(load_file(file_ext, load_filename) != -1)
-    {
-#if defined(NSPIRE_LIBRETRO)
-       if(load_gamepak(NULL, load_filename, nspire_rtc_force_value(), FEAT_AUTODETECT,
-                       SERIAL_MODE_AUTO) != 0)
-#else
-       if(load_gamepak(load_filename) == -1)
-#endif
-       {
-         quit();
-       }
-       reset_gba();
-#if defined(NSPIRE_LIBRETRO)
-       nspire_frameskip_reset();
-       nspire_load_cartridge_backup();
-#endif
-#ifdef NSPIRE_BUILD
-       //change_ext(gamepak_filename, load_filename, ".qsv.tns");
-       //load_state(load_filename);
-       //remove(load_filename);
-	   	if (quick_save_slot)
-		{
-			u8 current_savestate_filename[512];
-			get_savestate_filename_noshot(quick_save_slot - 1, current_savestate_filename);
-			if (load_state(current_savestate_filename))
-			  quick_save_slot = 0;
-		}
-#endif
-       return_value = 1;
-       repeat = 0;
-#if defined(NSPIRE_LIBRETRO)
-       instruction_count = 0;
-       reg[OAM_UPDATED] = 1;
-#else
-       reg[CHANGED_PC_STATUS] = 1;
-#endif
-       menu_update_clock();
-    }
-    else
-    {
-      choose_menu(current_menu);
-    }
-#endif
   }
 
   void menu_restart()
   {
     if(!first_load)
     {
-#if defined(NSPIRE_LIBRETRO)
+      if(!ask("Restart the game?", "It goes back to its first screen. Anything you haven't saved is lost.",
+       "Keep playing", "Restart"))
+        return;
       nspire_apply_bios();
-#endif
       reset_gba();
-#if defined(NSPIRE_LIBRETRO)
       nspire_frameskip_reset();
       instruction_count = 0;
       reg[OAM_UPDATED] = 1;
       nspire_osd_message("Game restarted");
-#else
-      reg[CHANGED_PC_STATUS] = 1;
-#endif
       return_value = 1;
       repeat = 0;
     }
   }
 
-  void menu_change_state()
+  void place_save()
   {
-    get_savestate_filename(savestate_slot, current_savestate_filename);
-  }
-
-#if defined(NSPIRE_LIBRETRO)
-  void menu_save_state()
-  {
-    int slot;
-
-    if(first_load)
-      return;
-    slot = nspire_save_target();
+    int slot = nspire_drive_saves->next ? nspire_drive_saves->next() : -1;
     if(slot < 0)
-      snprintf(menu_status, sizeof(menu_status), "All 1000 slots are used.");
-    else if(states_save(slot))
-    {
-      savestate_slot = (u32)slot;
-      snprintf(menu_status, sizeof(menu_status), "Saved slot %03d.", slot);
-    }
+      tell("Couldn't save", "The USB drive has no free slot. Delete some saves on it, then try again.");
+    else if(nspire_drive_saves->save(slot) == 1)
+      repeat = 0;
+    else if(nspire_usbhub_recovering() || nspire_usbhub_doubtful() == 1)
+      tell("Couldn't save", "The USB hub is restarting: the drive comes back in a few seconds. Try again then.");
     else
-      snprintf(menu_status, sizeof(menu_status), "Couldn't save slot %03d. Out of space?", slot);
+      tell("Couldn't save", "The USB drive is full or was taken out. Try again.");
   }
-
   void menu_load_state()
   {
     int result;
@@ -1979,764 +1928,492 @@ u32 menu(u16 *original_screen)
     result = states_load((int)savestate_slot);
     if(result == 1)
     {
-      nspire_osd_message("Loaded slot %03d", (int)savestate_slot);
+      nspire_osd_message("Loaded slot %d", (int)savestate_slot + 1);
+      nspire_frameskip_reset();
+      return_value = 1;
+      repeat = 0;
+    }
+    else if(result == 0)
+      snprintf(menu_status, sizeof(menu_status), "Slot %d is empty.", (int)savestate_slot + 1);
+    else
+      tell("That save can't be loaded", state_failure_text(0));
+  }
+
+  void load_game_save()
+  {
+    long sb = 0;
+    int sc = 0;
+    if(first_load || !nspire_backup_info(&sb, &sc))
+    {
+      snprintf(menu_status, sizeof(menu_status), "No in-game save found.");
+      return;
+    }
+    nspire_apply_bios();
+    reset_gba();
+    nspire_load_cartridge_backup();
+    nspire_frameskip_reset();
+    instruction_count = 0;
+    reg[OAM_UPDATED] = 1;
+    nspire_osd_message("Loaded in-game save");
+    return_value = 1;
+    repeat = 0;
+  }
+
+  void save_slot_now(int slot, int ask_replace, int allow_overwrite_msg)
+  {
+    int existed;
+    if(first_load)
+      return;
+    if(place == PLACE_DRIVE)
+    {
+      int next = nspire_drive_saves->next ? nspire_drive_saves->next() : -1;
+      if(slot != next)
+        snprintf(menu_status, sizeof(menu_status), "USB drive saves to New only.");
+      else
+        place_save();
+      return;
+    }
+    if(slot < 0)
+    {
+      tell("Couldn't save", "All 1000 slots are used. Delete some saves (M: All saves), then try again.");
+      return;
+    }
+    existed = states_exists(slot);
+    if(ask_replace && existed)
+    {
+      char title[32], text[96];
+      snprintf(title, sizeof(title), "Replace slot %d?", slot + 1);
+      snprintf(text, sizeof(text), "The save in slot %d is lost. You can't undo this.", slot + 1);
+      if(!ask(title, text, "No, keep it", "Replace"))
+        return;
+    }
+    if(states_save(slot))
+    {
+      savestate_slot = (u32)slot;
+      nspire_save_pick(-1);
+      nspire_osd_message(allow_overwrite_msg && existed ? "Saved over slot %d" : "Saved to slot %d", slot + 1);
+      repeat = 0;
+    }
+    else
+      tell("Couldn't save", state_failure_text(1));
+  }
+
+  /* UI17: the paused game's Saves place (m on Save and Load; System's Manage saves): a state picked there is
+   * loaded as Load loads it, and the game goes on from it */
+  /* A state picked in a Saves place loaded into the paused game, as Load loads it; a drive's by its own number
+   * (the calculator's picked slot, which Save and the game's keys go by, isn't set to a drive's number) */
+  void load_picked(int slot, int on_drive)
+  {
+    nspire_start_picture_has = -1;   /* (no start, no loading screen) */
+    free(nspire_start_picture);
+    nspire_start_picture = NULL;
+    if(!on_drive)
+    {
+      savestate_slot = (u32)slot;
+      menu_load_state();
+      return;
+    }
+    if(nspire_drive_saves && nspire_drive_saves->load(slot) == 1)
+    {
+      nspire_osd_message("Loaded slot %d (USB drive)", slot + 1);
       nspire_frameskip_reset();
       return_value = 1;
       repeat = 0;
     }
     else
-      snprintf(menu_status, sizeof(menu_status), result == 0 ? "Slot %03d is empty." :
-               "Couldn't load slot %03d.", (int)savestate_slot);
+      tell("That save can't be loaded", "The USB drive was taken out, or the save is damaged. The game goes on.");
   }
 
-  void menu_speed_test()
+  /* Back from a Saves place without a load: the picked slot as the saves are now */
+  void saves_place_after()
   {
-    if(!first_load)
-      nspire_speed_test();
+    if(place == PLACE_CALCULATOR && !states_exists((int)savestate_slot) && states_newest() >= 0)
+      savestate_slot = (u32)states_newest();
+    menu_redraw = 1;
   }
 
-  void menu_save_manager()
+  /* r19: the top row's SAVES: the paused game's saves (nspire_save_manager.c nspire_saves_tab: Resume, Save, its
+   * own save, each state), drawn under the same row; it takes the arrows until they leave its word, something
+   * is picked or esc is pressed. What is picked is done here, as the menu always did it: a save through
+   * save_slot_now (its questions and messages), a load through load_picked. */
+  auto void nav_to(u32 n);
+  auto u32 tab_of(void (*action)());
+  auto u32 next_visible(u32 n, int step);
+  auto void tabs_esc();
+  auto int option_hidden(menu_option_type *o);
+  void menu_saves()
   {
-    if(!first_load)
-      nspire_save_manager();
+    int slot = (int)savestate_slot, on_drive = 0, how;
+    u32 at = current_option_num;
+
+    if(first_load)
+      return;
+    nav_publish();
+    how = nspire_saves_tab(nav_names, nav_count, nav_saves, saves_nav, &slot, &on_drive);
+    saves_nav = 1;
+    menu_status[0] = 0;
+    switch(how)
+    {
+      case SAVES_TAB_RESUME:
+        menu_exit();
+        break;
+
+      case SAVES_TAB_SAVE:
+        place = on_drive ? PLACE_DRIVE : PLACE_CALCULATOR;
+        if(slot < 0)
+          slot = place == PLACE_DRIVE ? (nspire_drive_saves->next ? nspire_drive_saves->next() : -1) :
+           nspire_save_target();
+        save_slot_now(slot, 1, 1);
+        saves_nav = 2;   /* (not saved: its tiles again, on the one it was on, what happened said in their band) */
+        break;
+
+      case SAVES_TAB_LOAD:
+        /* (r19: the place it is loaded from is the menu's place from here on: with Saves on the USB
+         * drive, a calculator state loaded left the picked slot on the newest state at the menu's end, and
+         * the game's save key then wrote over that one) */
+        place = on_drive ? PLACE_DRIVE : PLACE_CALCULATOR;
+        load_picked(slot, on_drive);
+        saves_nav = 2;
+        break;
+
+      case SAVES_TAB_LOAD_GAME_SAVE:
+        /* the game starts again from its own save: asked first, as Restart is (what was played since that
+         * save is lost; and del, the GBA's A as the keys come, is enter here) */
+        if(ask("Restart from the in-game save?", "The game starts again from its own save. Anything not "
+         "saved since is lost.", "Keep playing", "Restart"))
+          load_game_save();
+        saves_nav = 2;
+        break;
+
+      case SAVES_TAB_LEFT:
+      case SAVES_TAB_RIGHT:
+        nav_to(next_visible(at, how == SAVES_TAB_LEFT ? -1 : 1));
+        break;
+
+      default:
+        nav_to(at);
+        tabs_esc();
+        break;
+    }
+    if(repeat && menu_status[0])
+    {
+      nspire_saves_status(menu_status);
+      menu_status[0] = 0;
+    }
+    saves_place_after();
   }
 
   void menu_rom_manager()
   {
     nspire_rom_manager();
   }
-#else
-  void menu_save_state()
+
+  /* More > Saves: the paused game's saves as a page (nspire_saves_place, the one GAMES' S opens for any game);
+   * a state picked there is loaded. Without a game: where the saves of a game are. */
+  void menu_save_manager()
   {
-    if(!first_load)
+    int slot = -1, on_drive = 0;
+    if(first_load)
     {
-      get_savestate_filename_noshot(savestate_slot,
-       current_savestate_filename);
-      save_state(current_savestate_filename, original_screen);
+      snprintf(menu_status, sizeof(menu_status), "In Games, press S on a game.");
+      return;
     }
-    menu_change_state();
+    if(nspire_saves_place(gamepak_filename, &slot, &on_drive))
+    {
+      place = on_drive ? PLACE_DRIVE : PLACE_CALCULATOR;
+      load_picked(slot, on_drive);
+    }
   }
 
-  void menu_load_state()
+  /* r19: Settings > Cheats: the codes of the game's cheat file, a line each with its switch (nspire_cheats.c) */
+  void menu_cheats()
   {
-    if(!first_load)
-    {
-      if (load_state(current_savestate_filename))
-      {
-        return_value = 1;
-        repeat = 0;
-#if defined(NSPIRE_LIBRETRO)
-        nspire_frameskip_reset();
-#endif
-      }
-    }
-  }
-#endif
-
-  void menu_load_state_file()
-  {
-#ifdef NSPIRE_BUILD
-    u8 *file_ext[] = { ".svs.tns", NULL };
-#else
-    u8 *file_ext[] = { ".svs", NULL };
-#endif
-    u8 load_filename[512];
-    if(load_file(file_ext, load_filename) != -1)
-    {
-      if (load_state(load_filename))
-      {
-        return_value = 1;
-        repeat = 0;
-#if defined(NSPIRE_LIBRETRO)
-        nspire_frameskip_reset();
-#endif
-      }
-    }
+    /* (a file with none of the engine's codes: said, where its tile is, instead of an empty page) */
+    if(!nspire_cheats_count())
+      snprintf(menu_status, sizeof(menu_status), "CodeBreaker codes only: none here.");
     else
-    {
-      choose_menu(current_menu);
-    }
+      nspire_cheats_page();
   }
 
-  void menu_fix_gamepad_help()
+  /* Controls: the keys on a drawing of the keypad (nspire_controls.c). */
+  void menu_controls()
   {
-#if !defined(PC_BUILD) && !defined(NSPIRE_BUILD)
-    clear_help();
-    current_option->help_string =
-     gamepad_help[gamepad_config_map[
-     gamepad_config_line_to_button[current_option_num]]];
-#endif
+    nspire_controls_screen();
   }
 
-  void submenu_graphics_sound()
+  /* PAD3: the USB port, the OS and the controller driver, live (nspire_padpage.c). */
+  void menu_controller_status()
   {
-
+    nspire_controller_page();
   }
 
-  void submenu_cheats_misc()
+  /* r16: Bluetooth's page (nspire_devices.c), listed while the build has it (nspire_bt) */
+  void menu_bluetooth()
   {
-
+    nspire_bluetooth_page();
   }
 
-  void submenu_gamepad()
+  /* Links, or unlinks; back to the game either way (it goes on while the
+   * other GBA is looked for). */
+  void menu_link()
+  {
+    if(first_load)
+      return;
+    if(nspire_link_state() == LINK_OFF)
+      nspire_link_connect();
+    else
+      nspire_link_disconnect();
+    if(nspire_link_state() != LINK_OFF)
+      repeat = 0;
+  }
+
+  /* The pages with nothing to prepare. */
+  void submenu_none()
   {
   }
 
-  void submenu_analog()
-  {
-
-  }
-
-  void submenu_savestate()
-  {
-    print_string("Savestate options:", COLOR_ACTIVE_ITEM, COLOR_BG, 10, 70);
-    menu_change_state();
-  }
-
-  void submenu_about()
-  {
-#if defined(NSPIRE_LIBRETRO)
-    return;   /* the About page draws it (nspire_ui_screens.c) */
-#endif
-    print_string("gpsp-libretro for nSpire (Alpha v0.4.1)", COLOR_ACTIVE_ITEM, COLOR_BG, 10, 10);
-    print_string("by andymcca", COLOR_ACTIVE_ITEM, COLOR_BG, 10, 20);
-#if defined(NSPIRE_LIBRETRO)
-    print_string("+ tear-free CX II output, 1000 save slots,", COLOR_INACTIVE_ITEM, COLOR_BG, 10, 40);
-    print_string("  compressed states and ROMs (.gbz), hotkeys,", COLOR_INACTIVE_ITEM, COLOR_BG, 10, 50);
-    print_string("  settings per game, CPU speed, brightness,", COLOR_INACTIVE_ITEM, COLOR_BG, 10, 60);
-    print_string("  number keys and your own order in the list", COLOR_INACTIVE_ITEM, COLOR_BG, 10, 70);
-#endif
-    print_string("Credits:", COLOR_ACTIVE_ITEM, COLOR_BG, 10, 90);
-    print_string("Exophase", COLOR_INACTIVE_ITEM, COLOR_BG, 10, 100);
-    print_string("David G.F.", COLOR_INACTIVE_ITEM, COLOR_BG, 10, 110);
-    print_string("calc84maniac", COLOR_INACTIVE_ITEM, COLOR_BG, 10, 120);
-    print_string("Vogtinator", COLOR_INACTIVE_ITEM, COLOR_BG, 10, 130);
-  }
-
-  void submenu_main()
-  {
-#if defined(NSPIRE_LIBRETRO)
-    return;   /* the main menu draws the game's name */
-#endif
-    if (*gamepak_filename)
-	{
-#if defined(NSPIRE_LIBRETRO)
-		/* The ROM's file name: its path is absolute, and too long. */
-		const char *slash = strrchr(gamepak_filename, '/');
-		snprintf((char *)print_buffer, sizeof(print_buffer), "%s", slash ? slash + 1 : gamepak_filename);
-#else
-		strncpy(print_buffer, gamepak_filename, 80);
-#endif
-		print_string(print_buffer, COLOR_ROM_INFO, COLOR_BG, 10, 10);
-		sprintf(print_buffer, "%s  %s  %s", gamepak_title,
-		 gamepak_code, gamepak_maker);
-		print_string(print_buffer, COLOR_ROM_INFO, COLOR_BG, 10, 20);
-
-		get_savestate_filename_noshot(savestate_slot,
-		 current_savestate_filename);
-	}
-	else
-	{
-		print_string("gpsp-libretro for nspire (Alpha v0.4.1)",
-		 COLOR_ACTIVE_ITEM, COLOR_BG, 10, 10);
-	}
-  }
-
-  u8 *yes_no_options[] = { "no", "yes" };
   u8 *enable_disable_options[] = { "disabled", "enabled" };
-
-#if !defined(GP2X_BUILD)
-  u8 *frameskip_options[] = { "automatic", "manual", "off" };
-#endif
-  u8 *frameskip_variation_options[] = { "uniform", "random" };
-
-#if defined(NSPIRE_LIBRETRO)
-  u8 *bios_source_options[] = {
-    "Built-in BIOS",
-    "gba_bios.bin.tns (official)"
-  };
-  u8 *nspire_sprlim_options[] = { "disabled", "enabled" };
-  u8 *nspire_rtc_options[] = { "auto", "enabled", "disabled" };
-  u8 *nspire_frame_mix_options[] = { "disabled", "enabled" };
-  u8 *nspire_lcd_cache_options[] = { "Range", "Full" };
-  u8 *nspire_fps_overlay_options[] = { "off", "on", "detailed" };
-  u8 *nspire_gba_blend_options[] = { "On", "Off (fast)" };
-  u8 *nspire_video_renderer_options[] = { "video.cc", "Legacy (video.c)" };
-  u8 *nspire_dynarec_ram_policy_options[] = { "Partial SMC", "Classic" };
-  u8 *brightness_options[] = { "calculator's", "1 (dimmest)", "2", "3", "4", "5", "6", "7",
-   "8", "9", "10 (brightest)" };
-  u8 *cpu_speed_options[] = { "normal", "408 MHz", "420 MHz", "432 MHz", "444 MHz", "456 MHz",
-   "468 MHz", "480 MHz", "492 MHz", "504 MHz" };
+  /* r19: the settings a player needs, each with a name and values that say what they are without the manual
+   * (labels a beginner understands, where a name like Less flicker said too little, and no setting that
+   * isn't needed). What went from the pages (its value kept as the
+   * files have it): Skip up to and Skip pattern (manual frame skip's), Sprite limit, Compress saves, In-game
+   * save's time, ROM cache, Sound's switch (volume 0 is off) and Channels. Speed test and LCD cache moved to
+   * System, Blending to Speed, Cartridge clock to System, Link (the paused menu's choice) to its page.
+   * A setting with up to CYCLE_MAX values is changed by enter alone, a press a value (until r19 only off/on
+   * was: the others took enter, an arrow, enter); one with more (a range) between chevrons, by the arrows. */
+  #define CYCLE_MAX 4
+  u8 *frameskip_options[] = { "Auto", "Manual", "Off" };
+  u8 *brightness_options[] = { "System", "1/20", "2/20", "3/20", "4/20", "5/20", "6/20", "7/20", "8/20",
+   "9/20", "10/20", "11/20", "12/20", "13/20", "14/20", "15/20", "16/20", "17/20", "18/20", "19/20", "20/20" };
+  /* (r19: every value of a tile fits a third of the width, so its page is three across: "Wireless adapter"
+   * was longer) */
+  u8 *link_device_options[] = { "Auto", "Wireless", "Cable", "Cable, exact" };
   u8 *off_on_options[] = { "off", "on" };
-#endif
+  u8 *slot_options[] = { "Same slot", "New slot" };
+  u8 *saves_on_options[] = { (u8 *)"Calculator", (u8 *)"USB drive" };
 
-#ifndef PSP_BUILD
-  u8 *audio_buffer_options[] =
+  /* r19: the picture's size is one setting of three, named for what the player sees (the old names Full, Fit
+   * and Small said too little): Original (the GBA's own pixels, a border round them), Fit (as wide as the screen,
+   * the GBA's shape kept: bars above and below), Stretch (the whole screen, a little taller than it should be).
+   * Fit is SMOOTHED (scaled_aspect), always: the sharp Fit (scaled_raw) is the one that went. (The first cut
+   * made it the sharp one, on the idea that few players use a smoothed picture; it is the other way round:
+   * on the calculator the sharp one looked wrong, and few players turn the smoothing off.) */
+  u8 *picture_options[] = { "Original", "Fit", "Stretch" };
+  static const char *const picture_help[] = { "The GBA's own pixels, with a border.",
+                                              "Fills the width. Bars above and below.",
+                                              "Fills the screen. A little taller." };
+  u32 picture_pick = 0;
+
+  void picture_sync()
   {
-    "16 bytes", "32 bytes", "64 bytes",
-    "128 bytes", "256 bytes", "512 bytes", "1024 bytes", "2048 bytes",
-    "4096 bytes", "8192 bytes", "16284 bytes"
-  };
-#else
-  u8 *audio_buffer_options[] =
+    picture_pick = screen_scale == unscaled ? 0 : screen_scale == fullscreen ? 2 : 1;
+  }
+
+  void picture_apply()
   {
-    "3072 bytes", "4096 bytes", "5120 bytes", "6144 bytes", "7168 bytes",
-    "8192 bytes", "9216 bytes", "10240 bytes", "11264 bytes", "12288 bytes"
-  };
+    screen_scale = picture_pick == 0 ? unscaled : picture_pick == 2 ? fullscreen : scaled_aspect;
+  }
 
-#endif
+  /* the volume's steps (until r19 the Sound page's, nspire_audio_page) */
+  static char volume_text[NSPIRE_VOLUME_MAX + 1][8];
+  u8 *volume_options[NSPIRE_VOLUME_MAX + 1];
 
-  u8 *update_backup_options[] = { "Exit only", "Automatic" };
-
-  u8 *gamepad_config_buttons[] =
+  for(i = 0; i <= NSPIRE_VOLUME_MAX; i++)
   {
-    "UP",
-    "DOWN",
-    "LEFT",
-    "RIGHT",
-    "A",
-    "B",
-    "L",
-    "R",
-    "START",
-    "SELECT",
-    "MENU",
-    "FASTFORWARD",
-    "LOAD STATE",
-    "SAVE STATE",
-    "RAPIDFIRE A",
-    "RAPIDFIRE B",
-    "RAPIDFIRE L",
-    "RAPIDFIRE R",
-    "VOLUME UP",
-    "VOLUME DOWN",
-    "DISPLAY FPS",
-    "NOTHING"
-  };
+    snprintf(volume_text[i], sizeof(volume_text[i]), "%u/%u", (unsigned)i, (unsigned)NSPIRE_VOLUME_MAX);
+    volume_options[i] = (u8 *)volume_text[i];
+  }
 
-  // Marker for help information, don't go past this mark (except \n)------*
-  menu_option_type graphics_sound_options[] =
+  u8 *show_speed_options[] = { "Off", "On", "Detailed" };
+  u8 *settings_for_plain[] = { "All games", "This game" };
+
+  /* ---- Settings (docs/ui/r19.txt). r19, after nine pages of a few tiles each (too many menus, cluttered;
+   * the design is one screen, the settings as tiles on it): ONE screen, under the top
+   * row's SETTINGS: what a player changes, each a tile with its value, and the screens that are lists (Keys,
+   * Bluetooth, Cheats). Everything else is one page behind its last tile, MORE. The last string of a setting is
+   * the one sentence the band shows while it is picked: only where its name and value can't say what it
+   * does. ---- */
+
+  void submenu_apply()
   {
-    string_selection_option(NULL, "Display scaling", scale_options,
-     (u32 *)(&screen_scale),
-     sizeof(scale_options) / sizeof(scale_options[0]),
-#if !defined(GP2X_BUILD) && !defined(NSPIRE_BUILD)
-     "Determines how the GBA screen is resized in relation to the entire\n"
-     "screen. Select unscaled 3:2 for GBA resolution, scaled 3:2 for GBA\n"
-     "aspect ratio scaled to fill the height of the PSP screen, and\n"
-     "fullscreen to fill the entire PSP screen."
-#endif
-#if defined(NSPIRE_LIBRETRO)
-     "3:2 keeps the GBA's shape (320x214); full screen\n"
-     "fills it. Smooth blends the pixels, sharp is the\n"
-     "fastest. Small: the GBA's own 240x160."
-#endif
-     "", 2),
-#if defined(NSPIRE_LIBRETRO)
-    string_selection_option(nspire_brightness_apply, "Screen brightness",
-     brightness_options, &nspire_brightness, BRIGHTNESS_LEVELS + 1,
-     "The backlight while gpSP runs (CX II); the\n"
-     "calculator's own comes back when gpSP closes.\n"
-     "In a game: + and - (Configure input).", 3),
-#endif
-#if !defined(GP2X_BUILD) && !defined(NSPIRE_BUILD)
-    string_selection_option(NULL, "Screen filtering", yes_no_options,
-     (u32 *)(&screen_filter), 2,
-     "Determines whether or not bilinear filtering should be used when\n"
-     "scaling the screen. Selecting this will produce a more even and\n"
-     "smooth image, at the cost of being blurry and having less vibrant\n"
-     "colors.", 3),
-#endif
-#if defined(NSPIRE_BUILD)
-    string_selection_option(NULL, "Frameskip type", frameskip_options,
-     (u32 *)(&current_frameskip_type), 3,
-     "Automatic: skip drawing only when the game falls\n"
-     "behind. Manual: draw 1 in N+1. Off: draw them all.", 5),
-    numeric_selection_option(NULL, "Frameskip value", &frameskip_value, 100,
-     "Automatic: the most frames skipped in a row.\n"
-     "Manual: N frames skipped for each one drawn.", 6),
-    string_selection_option(NULL, "Frameskip variation",
-     frameskip_variation_options, &random_skip, 2,
-     "Manual frameskip at random times: can stop\n"
-     "things that flicker from disappearing.", 7),
-#if defined(NSPIRE_LIBRETRO)
-    string_selection_option(NULL, "LCD framebuffer cache",
-     nspire_lcd_cache_options, &nspire_lcd_cache_clean_full, 2,
-     "Landscape LCDs only (not the CX II): how a frame\n"
-     "leaves the cache before it is shown. Full if you\n"
-     "see corruption.", 8),
-    string_selection_option(NULL, "Show FPS counter",
-     nspire_fps_overlay_options, &nspire_fps_overlay, 3,
-     "Pictures a second / the most (fast forward: game\n"
-     "frames / 60). Detailed: ms per frame running the\n"
-     "game, drawing, showing it (and gpsp_perf.txt).", 9),
-    string_selection_option(NULL, "GBA blending (BLDCNT)",
-     nspire_gba_blend_options, &nspire_gba_blend_off, 2,
-     "On: see-through layers, fades and sprites drawn\n"
-     "properly. Off (fast): skips them (modes 0-2 and\n"
-     "4); wrong in many games.", 10),
-    string_selection_option(NULL, "Video renderer",
-     nspire_video_renderer_options, &nspire_video_renderer_choice, 2,
-     "libretro video.cc is the default renderer.\n"
-     "legacy old_video/video.c can be faster in some\n"
-     "scenes (uses video_blend.S).", 11),
-    string_selection_option(NULL, "Fast forward max speed",
-     (u8 **)nspire_ff_max_names, &nspire_ff_max, NSPIRE_FF_CHOICES,
-     "Fast forward's top speed, 1.1x to 10x, or\n"
-     "unlimited. If the game can't reach it, it runs as\n"
-     "fast as it can and still draws every picture.", 12),
-#endif
-#elif !defined(GP2X_BUILD)
-    string_selection_option(NULL, "Frameskip type", frameskip_options,
-     (u32 *)(&current_frameskip_type), 3,
-#if !defined(NSPIRE_BUILD)
-     "Determines what kind of frameskipping to use.\n"
-     "Frameskipping may improve emulation speed of many games.\n"
-#endif
-     "Off: Do not skip any frames.\n"
-     "Auto: Skip up to N frames (see next opt) as needed.\n"
-     "Manual: Always render only 1 out of N + 1 frames."
-     , 5),
-    numeric_selection_option(NULL, "Frameskip value", &frameskip_value, 100,
-#if !defined(NSPIRE_BUILD)
-     "For auto frameskip, determines the maximum number of frames that\n"
-     "are allowed to be skipped consecutively.\n"
-     "For manual frameskip, determines the number of frames that will\n"
-     "always be skipped."
-#endif
-     "", 6),
-    string_selection_option(NULL, "Frameskip variation",
-     frameskip_variation_options, &random_skip, 2,
-#if !defined(NSPIRE_BUILD)
-     "If objects in the game flicker at a regular rate certain manual\n"
-     "frameskip values may cause them to normally disappear. Change this\n"
-     "value to 'random' to avoid this. Do not use otherwise, as it tends to\n"
-     "make the image quality worse, especially in high motion games."
-#endif
-     "", 7),
-#endif
-#ifndef NSPIRE_BUILD
-    string_selection_option(NULL, "Audio output", yes_no_options,
-     &global_enable_audio, 2,
-     "Select 'no' to turn off all audio output. This will\n"
-     "not result in a significant change in performance.", 9),
-#ifndef PSP_BUILD
-    string_selection_option(NULL, "Audio buffer", audio_buffer_options,
-             &audio_buffer_size_number, 11,
-#else
-    string_selection_option(NULL, "Audio buffer", audio_buffer_options,
-             &audio_buffer_size_number, 10,
-#endif
-
-#ifdef PSP_BUILD
-     "Set the size (in bytes) of the audio buffer. Larger values may result\n"
-     "in slightly better performance at the cost of latency; the lowest\n"
-     "value will give the most responsive audio.\n"
-     "This option requires gpSP to be restarted before it will take effect.",
-#else
-     "Set the size (in bytes) of the audio buffer.\n"
-     "This option requires gpSP restart to take effect.",
-#endif
-     10),
-#endif
-#if defined(NSPIRE_LIBRETRO)
-    action_option(menu_speed_test, NULL, "Run speed test",
-     "Runs the game from here for 25 seconds, four\n"
-     "ways, and shows where the time goes; then it's\n"
-     "put back. Results: gpsp_results.txt.", 13),
-    submenu_option(NULL, "Back", "Return to the main menu.", 15)
-#else
-    submenu_option(NULL, "Back", "Return to the main menu.", 12)
-#endif
-  };
-
-  make_menu(graphics_sound, submenu_graphics_sound, NULL);
-
-#if defined(NSPIRE_LIBRETRO)
-  menu_option_type cheats_misc_options[] =
-  {
-    cheat_option(0),
-    cheat_option(1),
-    cheat_option(2),
-    cheat_option(3),
-    cheat_option(4),
-    cheat_option(5),
-    cheat_option(6),
-    cheat_option(7),
-    cheat_option(8),
-    cheat_option(9),
-    string_selection_option(NULL, "Auto-increment slot on save", off_on_options,
-     &nspire_auto_increment, 2,
-     "On: every save goes to a new slot after the\n"
-     "highest, so nothing is overwritten. Off: saves\n"
-     "go to the slot picked.", 10),
-    string_selection_option(NULL, "Save a state when leaving", off_on_options,
-     &nspire_save_on_exit, 2,
-     "Save+Exit, Exit gpSP and Load new game save a\n"
-     "state first, to carry on from there next time.", 11),
-    string_selection_option(NULL, "Load newest state on start", off_on_options,
-     &nspire_load_on_start, 2,
-     "Starting a game loads its newest state. To start\n"
-     "without it once: shift+enter in the file list.", 12),
-    string_selection_option(NULL, "Update backup",
-     update_backup_options, &update_backup_flag, 2,
-     "When in-game saves are written: automatically, a\n"
-     "moment after the game saves, or only when leaving.", 13),
-    string_selection_option(NULL, "Compress saves", off_on_options,
-     &nspire_compress_saves, 2,
-     "New states and in-game saves (.sav.gz) packed\n"
-     "small. Off: as they are, for other emulators.\n"
-     "Save manager (main menu) changes old ones.", 14),
-    submenu_option(NULL, "Back", "Return to the main menu.", 15)
-  };
-#else
-  menu_option_type cheats_misc_options[] =
-  {
-    cheat_option(0),
-    cheat_option(1),
-    cheat_option(2),
-    cheat_option(3),
-    cheat_option(4),
-    cheat_option(5),
-    cheat_option(6),
-    cheat_option(7),
-    cheat_option(8),
-    cheat_option(9),
-#ifndef NSPIRE_BUILD
-    string_selection_option(NULL, "Clock speed",
-     clock_speed_options, &clock_speed_number,
-     sizeof(clock_speed_options) / sizeof(clock_speed_options[0]),
-     "Change the clock speed of the device. Higher clock\n"
-     "speed will yield better performance, but will drain\n"
-     "battery life further.", 11),
-#endif
-    string_selection_option(NULL, "Update backup",
-     update_backup_options, &update_backup_flag, 2,
-#ifdef GP2X_BUILD
-     "Determines when in-game save files should be\n"
-     "written back to SD card.",
-#elif defined(NSPIRE_BUILD)
-	 "Determines when in-game save files should be\n"
-	 "written back to internal storage memory.\n",
-#else
-     "Determines when in-game save files should be written back to\n"
-     "memstick. If set to 'automatic' writebacks will occur shortly after\n"
-     "the game's backup is altered. On 'exit only' it will only be written\n"
-     "back when you exit from this menu (NOT from using the home button).\n"
-     "Use the latter with extreme care.",
-#endif
-     12),
-    submenu_option(NULL, "Back", "Return to the main menu.", 14)
-  };
-#endif
-
-  make_menu(cheats_misc, submenu_cheats_misc, NULL);
-
-  menu_option_type savestate_options[] =
-  {
-    numeric_selection_action_hide_option(menu_load_state, menu_change_state,
-     "Load savestate from current slot", &savestate_slot, 10,
-     "Select to load the game state from the current slot\n"
-     "for this game.\n"
-     "Press left + right to change the current slot.", 6),
-    numeric_selection_action_hide_option(menu_save_state, menu_change_state,
-     "Save savestate to current slot", &savestate_slot, 10,
-     "Select to save the game state to the current slot\n"
-     "for this game.\n"
-     "Press left + right to change the current slot.", 7),
-    numeric_selection_action_hide_option(menu_load_state_file,
-      menu_change_state,
-     "Load savestate from file", &savestate_slot, 10,
-     "Restore gameplay from a savestate file.\n"
-     "Note: The same file used to save the state must be\n"
-     "present.\n", 9),
-    numeric_selection_option(menu_change_state,
-     "Current savestate slot", &savestate_slot, 10,
-     "Change the current savestate slot.\n", 11),
-    submenu_option(NULL, "Back", "Return to the main menu.", 13)
-  };
-
-  make_menu(savestate, submenu_savestate, NULL);
+    nspire_emulator_options_apply();
+  }
 
   menu_option_type about_options[] =
   {
     submenu_option(NULL, "Back", "Return to the main menu.", 13)
   };
 
-  make_menu(about, submenu_about, NULL);
+  make_menu(about, submenu_none, NULL);
 
-#if defined(NSPIRE_LIBRETRO)
-  void submenu_emulator()
+  /* More: one screenful (eleven tiles at most: nothing scrolls). What is left once every choice of speed is
+   * made for the player (a choice that only decided speed has no tile and is fixed to the fast value): where
+   * saves go, the link's device, a game's own settings and
+   * keys, an older CX's LCD fix, and the things to do (restart, the games' manager, the speed test, About).
+   * Gone with their tiles, the value fixed (nspire_config_fast, nspire_stubs.c): Frame skip (Auto), Flicker fix
+   * (off), Compatibility (Fast), Transparency (on), Fast forward (no limit), the smoothed Fit. Gone with their
+   * tiles, the value as the files have it (a new file: the default): Sound delay, Sound output, BT quality,
+   * Turbo rate, CPU speed, Fast memory, Game clock, BIOS, Auto resume, Save on quit, Ask to delete, Link speed
+   * (the three that turn themselves down after a freeze still do). */
+  menu_option_type more_options[] =
   {
-    nspire_emulator_options_apply();
-  }
-
-  menu_option_type emulator_options[] =
-  {
+    /* (r19: back as a tile after a time fixed to Auto. Auto or Off; Manual, from an
+     * older file, shows until it is changed and is never offered) */
+    string_selection_option(NULL, "Frame skip", frameskip_options,
+     (u32 *)(&current_frameskip_type), 3,
+     "Auto: skips pictures when it runs slow.", 0),
+    string_selection_option(NULL, "Save to", slot_options,
+     &nspire_auto_increment, 2, "Where the save key puts a save.", 0),
+    string_selection_option(NULL, "Autosave to", slot_options,
+     &nspire_autosave_new_slot, 2, "", 1),
+    /* r16: where Save puts a state (a USB drive: nspire_places.h); shown while a drive can hold them */
+    string_selection_option(NULL, "Saves on", saves_on_options,
+     &nspire_saves_on, 2, "", 2),
+    string_selection_option(nspire_link_device_changed, "Link device", link_device_options,
+     (u32 *)&nspire_link_device, LINK_DEVICES,
+     "Auto picks what the game uses.", 3),
     string_selection_option(nspire_config_settings_for_changed, "Settings for",
-     settings_for_options, &nspire_settings_for, 2,
-     "All games, or this game only: the game keeps\n"
-     "its own graphics, emulator and save state\n"
-     "options.", 0),
-    numeric_selection_option(nspire_clamp_rom_buffer_size, "ROM buffer size (MiB)",
-     &nspire_rom_buffer_size_choice, 33,
-     "ROM page cache in MiB (2 to 32). Lower values\n"
-     "use less RAM but read the ROM file more often.", 2),
-    string_selection_option(NULL, "GBA BIOS source", bios_source_options,
-     &nspire_bios_choice, 2,
-     "Built-in: the open BIOS in gpSP. File: the\n"
-     "official gba_bios.bin.tns, in zgpSP_saves.\n"
-     "Applies when a game is loaded or restarted.", 3),
-    string_selection_option(NULL, "No sprite limit", nspire_sprlim_options,
-     &nspire_sprlim_choice, 2,
-     "Disabled: the 128 sprite cap, as on a GBA.\n"
-     "Enabled: all sprites drawn (may be slower).\n"
-     "As RetroArch's gpsp_sprlim.", 4),
-    string_selection_option(NULL, "RTC", nspire_rtc_options,
-     &nspire_rtc_choice, 3,
-     "The cartridge's real-time clock (gpsp_rtc).\n"
-     "Auto: for the games known to have one. Applies\n"
-     "the next time a game is loaded.", 5),
-    string_selection_option(NULL, "Interframe blending", nspire_frame_mix_options,
-     &nspire_frame_mix_choice, 2,
-     "Blends each frame with the one before, like the\n"
-     "GBA LCD's ghosting (libretro gpsp_frame_mixing).", 6),
-    string_selection_option(nspire_dynarec_ram_policy_menu_hook, "Dynarec RAM / SMC",
-     nspire_dynarec_ram_policy_options, &nspire_dynarec_ram_policy, 2,
-     "Partial SMC: code a game rewrites in RAM is\n"
-     "retranslated alone (faster). Classic: all of it\n"
-     "is flushed, as in old gpSP (slower).", 7),
-    string_selection_option(NULL, "CPU speed (CX II)", cpu_speed_options,
-     &nspire_cpu_speed, CPU_SPEEDS,
-     "Raised while a game runs; normal is 396 MHz (288\n"
-     "on USB). Try 432 first: faster ones can freeze.\n"
-     "A speed that froze goes back to normal next start.", 9),
-    submenu_option(NULL, "Back", "Return to the main menu.", 13)
+     settings_for_plain, &nspire_settings_for, 2, "", 4),
+    string_selection_option(nspire_config_keys_for_changed, "Keys for",
+     settings_for_plain, &nspire_keys_for, 2, "", 5),
+    string_selection_option(NULL, "LCD fix",
+     off_on_options, &nspire_lcd_cache_clean_full, 2,
+     "Try it if the picture is garbled.", 6),
+    action_option(menu_restart, NULL, "Game|Restart", "", 7),
+    /* (r19: the save manager was hard to find. It is S on a game in GAMES and the paused
+     * game's SAVES; neither says "manage". This tile opens the paused game's saves as a page: mark, delete,
+     * pack, copy to the drive.) */
+    action_option(menu_save_manager, NULL, "Saves|Manage", "", 8),
+    action_option(menu_rom_manager, NULL, "Games|Manage", "", 8),
+    submenu_option(&about_menu, "About", "", 10),
   };
 
-  make_menu(emulator, submenu_emulator, NULL);
-#endif
+  make_menu(more, submenu_apply, NULL);
 
-#ifdef PSP_BUILD
-
-  menu_option_type gamepad_config_options[] =
+  /* Settings: the one screen, eleven tiles at most (four rows of three: nothing scrolls). Volume first (0 is
+   * off). Bluetooth where the build has it (nspire_bluetooth.h), Link with a game, Cheats with codes. */
+  menu_option_type settings_options[] =
   {
-    gamepad_config_option("D-pad up     ", 0),
-    gamepad_config_option("D-pad down   ", 1),
-    gamepad_config_option("D-pad left   ", 2),
-    gamepad_config_option("D-pad right  ", 3),
-    gamepad_config_option("Circle       ", 4),
-    gamepad_config_option("Cross        ", 5),
-    gamepad_config_option("Square       ", 6),
-    gamepad_config_option("Triangle     ", 7),
-    gamepad_config_option("Left Trigger ", 8),
-    gamepad_config_option("Right Trigger", 9),
-    gamepad_config_option("Start        ", 10),
-    gamepad_config_option("Select       ", 11),
-    submenu_option(NULL, "Back", "Return to the main menu.", 13)
+    string_selection_option(NULL, "Volume", volume_options,
+     (u32 *)&nspire_audio_volume, NSPIRE_VOLUME_MAX + 1, "", 0),
+    string_selection_option(nspire_brightness_apply, "Brightness",
+     brightness_options, &nspire_brightness, BRIGHTNESS_LEVELS + 1, "", 1),
+    string_selection_option(picture_apply, "Screen size", picture_options,
+     &picture_pick, 3, "", 2),
+    string_selection_option(NULL, "FPS counter", show_speed_options,
+     &nspire_fps_overlay, 3, "", 3),
+    string_selection_option(NULL, "Autosave", autosave_options,
+     &nspire_autosave, AUTOSAVE_CHOICES, "", 4),
+    action_option(menu_controls, NULL, "Keys", "", 5),
+    /* (the USB port's messages send the player here: "USB problem: Settings > Controller") */
+    action_option(menu_controller_status, NULL, "Controller", "", 6),
+    action_option(menu_bluetooth, NULL, "Bluetooth", "", 7),
+    action_option(menu_link, NULL, "Link|Off", "", 8),   /* (its band: link_help_now, as the link stands) */
+    action_option(menu_cheats, NULL, "Cheats", "", 9),
+    submenu_option(&more_menu, "More", "", 10),
   };
 
+  make_menu(settings, submenu_apply, NULL);
 
-  menu_option_type analog_config_options[] =
-  {
-    analog_config_option("Analog up   ", 0),
-    analog_config_option("Analog down ", 1),
-    analog_config_option("Analog left ", 2),
-    analog_config_option("Analog right", 3),
-    string_selection_option(NULL, "Enable analog", yes_no_options,
-     &global_enable_analog, 2,
-     "Select 'no' to block analog input entirely.", 7),
-    numeric_selection_option(NULL, "Analog sensitivity",
-     &analog_sensitivity_level, 10,
-     "Determine sensitivity/responsiveness of the analog input.\n"
-     "Lower numbers are less sensitive.", 8),
-    submenu_option(NULL, "Back", "Return to the main menu.", 11)
-  };
-
-#endif
-
-#ifdef GP2X_BUILD
-
-  menu_option_type gamepad_config_options[] =
-  {
-    gamepad_config_option("D-pad up     ", 0),
-    gamepad_config_option("D-pad down   ", 1),
-    gamepad_config_option("D-pad left   ", 2),
-    gamepad_config_option("D-pad right  ", 3),
-    gamepad_config_option("A            ", 4),
-    gamepad_config_option("B            ", 5),
-    gamepad_config_option("X            ", 6),
-    gamepad_config_option("Y            ", 7),
-    gamepad_config_option("Left Trigger ", 8),
-    gamepad_config_option("Right Trigger", 9),
-#ifdef WIZ_BUILD
-    gamepad_config_option("Menu         ", 10),
-#else
-    gamepad_config_option("Start        ", 10),
-#endif
-    gamepad_config_option("Select       ", 11),
-#ifndef WIZ_BUILD
-    gamepad_config_option("Stick Push   ", 12),
-#endif
-    submenu_option(NULL, "Back", "Return to the main menu.", 14)
-  };
-
-
-  menu_option_type analog_config_options[] =
-  {
-    submenu_option(NULL, "Back", "Return to the main menu.", 11)
-  };
-
-#endif
-
-#ifdef PC_BUILD
-
-  menu_option_type gamepad_config_options[] =
-  {
-    submenu_option(NULL, "Back", "Return to the main menu.", 13)
-  };
-
-  menu_option_type analog_config_options[] =
-  {
-    submenu_option(NULL, "Back", "Return to the main menu.", 11)
-  };
-
-#endif
-
-  make_menu(gamepad_config, submenu_gamepad, NULL);
-  make_menu(analog_config, submenu_analog, NULL);
-
-#if defined(NSPIRE_LIBRETRO)
-  /* Over the paused game: playing first, then the settings pages and the
-   * managers, then leaving. A gap in the line numbers is a divider. */
+  /* r19: the top row: a word in each corner (Settings, Quit) and the selector between them:
+   * Games, and with a game paused Saves before it (its saves: Resume, Save and each state as tiles). It
+   * replaces a row of seven tabs, which looked cluttered; folders have no tab or menu of their own
+   * (the folders are items of the games' grid). */
   menu_option_type main_options[] =
   {
-    action_option(menu_exit, NULL, "Resume",
-     "Back to the game, where you left it.", 0),
-    numeric_selection_action_option(menu_save_state, NULL,
-     "Save state", &savestate_slot, MENU_SLOTS, "", SAVE_SLOT_LINE),
-    numeric_selection_action_option(menu_load_state, NULL,
-     "Load state", &savestate_slot, MENU_SLOTS, "", LOAD_SLOT_LINE),
-    action_option(menu_restart, NULL, "Restart",
-     "Starts the game over, as if the GBA were switched off and on.", 3),
-    submenu_option(&graphics_sound_menu, "Settings",
-     "Graphics, emulator, controls, saving and cheats. Left/right turn the pages.", 5),
-    action_option(menu_save_manager, NULL, "Save manager",
-     "This game's in-game save and states: compress, uncompress or delete them.", 6),
-    action_option(menu_rom_manager, NULL, "ROM manager",
-     "This folder's games: compress them into .zip files or back into .gba files. Saves stay.", 7),
-    action_option(menu_load, NULL, "Game list",
-     "Choose another game.", 9),
-    action_option(menu_quit, NULL, "Exit gpSP",
-     "Back to the calculator.", 10)
+    submenu_option(&settings_menu, "Settings", "", 0),
+    action_option(menu_saves, NULL, "Saves", "", 1),
+    action_option(menu_load, NULL, "Games", "", 2),
+    action_option(menu_quit, NULL, "Quit", "", 3)
   };
-#else
-  menu_option_type main_options[] =
-  {
-#ifdef NSPIRE_BUILD
-	submenu_option(&graphics_sound_menu, "Graphics options",
-     "Display scale, frameskip, FPS counter, blending,\n"
-     "renderer, and the speed test.", 0),
-#else
-    submenu_option(&graphics_sound_menu, "Graphics and Sound options",
-     "Select to set display parameters and frameskip\n"
-     "behavior, audio on/off, buffer size, and filtering.", 0),
-#endif
-    numeric_selection_action_option(menu_load_state, NULL,
-     "Load state from slot", &savestate_slot, MENU_SLOTS,
-     "Loads the slot picked. Left/right pick the slot\n"
-     "(hold them to go faster).", LOAD_SLOT_LINE),
-    numeric_selection_action_option(menu_save_state, NULL,
-     "Save state to slot", &savestate_slot, MENU_SLOTS,
-     "Saves the game here: to a new slot with auto-\n"
-     "increment on (Cheats and Misc), else to the\n"
-     "slot picked.", SAVE_SLOT_LINE),
-#if !defined(NSPIRE_BUILD)
-    submenu_option(&savestate_menu, "Savestate options",
-     "Select to enter a menu for loading, saving, and\n"
-     "viewing the currently active savestate for this game\n"
-     "(or to load a savestate file from another game)", 4),
-#endif
-	submenu_option(&gamepad_config_menu, "Configure input",
-     "Two keys for each GBA button and hotkey, or key\n"
-     "combinations; for all games or this one.", 6),
-#if !defined(GP2X_BUILD) && !defined(NSPIRE_BUILD)
-    submenu_option(&analog_config_menu, "Configure analog input",
-     "Select to change the in-game behavior of the PSP analog nub.", 7),
-#endif
-    submenu_option(&cheats_misc_menu, "Cheats and Miscellaneous options",
-     "Cheats, save state options (auto-increment, save\n"
-     "when leaving, load on start), in-game saves,\n"
-     "compressing saves.", 8),
-    submenu_option(&about_menu, "About",
-     "View credits and acknowledgements.", 10),
-    action_option(menu_load, NULL, "Load new game",
-     "Select to load a new game\n"
-     "(will exit a game if currently playing).", 11),
-    action_option(menu_restart, NULL, "Restart game",
-     "Select to reset the GBA with the current game\n"
-     "loaded.", 12),
-    action_option(menu_exit, NULL, "Return to game",
-     "Select to exit this menu and resume gameplay.", 13),
-    action_option(menu_quit, NULL, "Exit gpSP",
-     "Select to exit gpSP and return to the menu.", 15)
-  };
-#endif
 
-  make_menu(main, submenu_main, NULL);
-
-#if defined(NSPIRE_LIBRETRO)
-  /* With auto-increment on, a save goes to a new slot: left/right don't
-   * pick one for it then. (draw_menu_ui shows which.) */
-  void refresh_slot_lines()
-  {
-    u32 n;
-
-    for(n = 0; n < sizeof(main_options) / sizeof(main_options[0]); n++)
-      if(main_options[n].line_number == SAVE_SLOT_LINE)
-        main_options[n].option_type = nspire_auto_increment ? ACTION_OPTION :
-         NUMBER_SELECTION_OPTION | ACTION_OPTION;
-  }
-#endif
+  make_menu(main, submenu_none, NULL);
 
 #if defined(NSPIRE_LIBRETRO)
   /* ---- The new look (nspire_ui_screens.c) ---- */
 
-  /* The settings pages, in the order tab goes through them. */
-  menu_type *settings_pages[] =
-   { &graphics_sound_menu, &emulator_menu, &gamepad_config_menu, &cheats_misc_menu, &about_menu };
-  static const char *const settings_tabs[] =
-   { "Graphics", "Emulator", "Controls", "Saving", "About" };
-  const int settings_count = sizeof(settings_tabs) / sizeof(settings_tabs[0]);
   static struct ui_menu_view view, last_view;
   static char last_status[80];
-  static u16 paused_picture[STATE_PIC_W * STATE_PIC_H];
-  static u16 slot_picture[STATE_PIC_W * STATE_PIC_H];
-  int slot_picture_for = -1;   /* the slot in slot_picture, -1 none yet */
-  int slot_picture_has = 0;
-  int slot_waiting = -1;       /* picked, its picture not looked up yet */
-  u32 slot_picked_at = 0;
-  int menu_redraw = 1;
-  int capturing = 0;
 
-  int settings_page_of(menu_type *m)
+  /* The pages: their names (what the PC tests see, "More:3"); -1 for the top row. Settings is the one under the
+   * top row itself (drawn with the row, not a path). */
+  static const char *const page_titles[] = { "Settings", "More", "About" };
+  int page_of(menu_type *m)
   {
-    int n;
-    for(n = 0; n < settings_count; n++)
-      if(settings_pages[n] == m)
-        return n;
-    return -1;
+    return m == &settings_menu ? 0 : m == &more_menu ? 1 : m == &about_menu ? 2 : -1;
+  }
+  /* The page a page is opened from (esc goes back to it): About from More, the others from Settings. */
+  menu_type *page_parent(menu_type *m)
+  {
+    return m == &about_menu ? &more_menu : &settings_menu;
+  }
+
+  /* The tile of Settings the arrows were last on (settings_options' index), kept while the menu is open */
+  static u32 settings_pick;
+
+  /* The top row with SETTINGS picked, the arrows on the row (its tiles stay under it, none picked). */
+  void settings_to_row()
+  {
+    u32 n;
+    if(current_menu == &settings_menu)
+      settings_pick = current_option_num;
+    for(n = 0; n < main_menu.num_options; n++)
+      if(main_menu.options[n].sub_menu == &settings_menu)
+        nav_to(n);
+  }
+
+  /* Down or enter on SETTINGS: the arrows into its tiles, on the one they were last on. */
+  void settings_open()
+  {
+    choose_menu(&settings_menu);
+    if(settings_pick < settings_menu.num_options && !option_hidden(settings_options + settings_pick))
+    {
+      current_option_num = settings_pick;
+      current_option = settings_options + settings_pick;
+    }
+  }
+
+  /* Back from a page: to the tile that opened it. */
+  void back_to(menu_type *menu, menu_type *opened)
+  {
+    u32 n;
+    choose_menu(menu);
+    for(n = 0; n < menu->num_options; n++)
+      if(menu->options[n].sub_menu == opened)
+      {
+        current_option_num = n;
+        current_option = menu->options + n;
+      }
   }
 
   /* Lines the pages leave out: "Back" (esc goes back) and cheats that
    * aren't loaded. */
   int option_hidden(menu_option_type *o)
   {
-    const u8 *cheat = (const u8 *)o->display_string;
     if((o->option_type & SUBMENU_OPTION) && !o->sub_menu)
       return 1;
-    if(cheat >= &cheat_format_str[0][0] && cheat < &cheat_format_str[0][0] + sizeof(cheat_format_str))
-      return (u32)((cheat - &cheat_format_str[0][0]) / sizeof(cheat_format_str[0])) >= num_cheats;
+    /* without a game (one that didn't start): nothing to restart, no saves of its own */
+    if(first_load && (o->action_function == menu_restart || o->action_function == menu_saves))
+      return 1;
+    /* the main menu without a game (one that didn't start): no game to go
+     * back to, save, load, trade in or cheat; and "Choose a game" only then */
+    /* Cheats: a game whose cheat file was found (nspire_cheats.c; one with no code the engine runs too: its
+     * tile says so, or the player is left wondering why the file does nothing) */
+    if(o->action_function == menu_cheats && (first_load || !(nspire_cheats_count() || nspire_cheats_skipped())))
+      return 1;
+    /* r16: what other work brings, shown once it is there: Bluetooth's page, the drive's saves */
+    if(o->action_function == menu_bluetooth && !nspire_bt)
+      return 1;
+    if(o->current_option == &nspire_saves_on && !nspire_places_ready())
+      return 1;
+    /* without a game: nothing to link */
+    if(first_load && o->action_function == menu_link)
+      return 1;
+    /* (r19) where the autosave goes, only while there is one; the older CX's LCD fix, only there */
+    if(o->current_option == &nspire_autosave_new_slot && !nspire_autosave)
+      return 1;
+    if(o->current_option == &nspire_lcd_cache_clean_full && is_cx2)
+      return 1;
     return 0;
   }
 
@@ -2756,180 +2433,351 @@ u32 menu(u16 *original_screen)
   /* "Display scaling: %s" -> "Display scaling"; values start upper case. */
   void row_label(const char *display, char *out, size_t size)
   {
-    const char *colon = strstr(display, ": %");
-    snprintf(out, size, "%.*s", colon ? (int)(colon - display) : (int)strlen(display), display);
+    const char *colon = strstr(display, ": %"), *bar = strchr(display, '|');
+    const char *end = colon ? colon : bar ? bar : display + strlen(display);
+    snprintf(out, size, "%.*s", (int)(end - display), display);
   }
 
-  /* A two-way line (off/on): enter flips it. */
+  /* r19: the top row as the list draws it (list_draw): this menu's tabs, Games' place among them. */
+  void nav_publish()
+  {
+    u32 n;
+    nav_count = 0;
+    nav_games = 0;
+    nav_saves = -1;
+    for(n = 0; n < main_menu.num_options && nav_count < 8; n++)
+    {
+      menu_option_type *o = main_menu.options + n;
+      if(option_hidden(o))
+        continue;
+      if(o->action_function == menu_load)
+        nav_games = nav_count;
+      if(o->action_function == menu_saves)
+        nav_saves = nav_count;
+      row_label((const char *)o->display_string, nav_text[nav_count], sizeof(nav_text[0]));
+      nav_names[nav_count] = nav_text[nav_count];
+      nav_count++;
+    }
+  }
+
+  /* The top row's tab n (main_options' index) picked, the arrows on the row. */
+  void nav_to(u32 n)
+  {
+    current_menu = &main_menu;
+    current_option_num = n;
+    current_option = main_menu.options + n;
+    editing = 0;
+    menu_redraw = 1;
+  }
+
+  u32 tab_of(void (*action)())
+  {
+    u32 n;
+    for(n = 0; n < main_menu.num_options; n++)
+      if(main_menu.options[n].action_function == action)
+        return n;
+    return 0;
+  }
+
+  /* r19: the list (Games, Folders) was left without a game picked: by an arrow past its two tabs, to the tab
+   * before or after them; by esc, as esc on any tab (tabs_esc). */
+  auto void tabs_esc();
+  void list_left()
+  {
+    current_menu = &main_menu;
+    if(nspire_list_nav_exit < 0)
+    {
+      current_option_num = tab_of(menu_load);
+      nav_to(next_visible(current_option_num, -1));
+    }
+    else if(nspire_list_nav_exit > 0)
+    {
+      current_option_num = tab_of(menu_load);
+      nav_to(next_visible(current_option_num, 1));
+    }
+    else
+    {
+      nav_to(tab_of(menu_load));
+      tabs_esc();
+    }
+    nspire_list_nav_exit = 0;
+    nspire_list_left_by_esc = 0;
+  }
+
+  /* esc (or the menu key) with the arrows on the tabs: back to the game; without a game there is nothing to go
+   * back to: the block goes to Quit (enter there leaves gpSP; no key leaves it by itself). */
+  void tabs_esc()
+  {
+    if(first_load)
+      nav_to(tab_of(menu_quit));
+    else
+      menu_exit();
+  }
+
+  /* A two-way line (off/on): enter flips it. Blending's is the other way
+   * round ("On", "Off (fast)": its variable says it is off). */
   int option_is_switch(menu_option_type *o)
   {
     const char *const *names = (const char *const *)o->options;
     return (o->option_type & STRING_SELECTION_OPTION) && o->num_options == 2 &&
      ((!strcmp(names[0], "off") && !strcmp(names[1], "on")) ||
       (!strcmp(names[0], "disabled") && !strcmp(names[1], "enabled")) ||
-      (!strcmp(names[0], "no") && !strcmp(names[1], "yes")));
+      (!strcmp(names[0], "no") && !strcmp(names[1], "yes")) ||
+      (!strcmp(names[0], "On") && !strncmp(names[1], "Off", 3)));
   }
 
+  /* Whether a switch is on: its second value, or its first when that is "On". */
+  int switch_is_on(menu_option_type *o)
+  {
+    const char *const *names = (const char *const *)o->options;
+    return (*o->current_option == 1) != !strcmp(names[0], "On");
+  }
+
+  /* A line's value as it is now; row_value_of: as it is with the value n (ui18: every value a tile can show is
+   * measured, tiles_fit) */
+  auto void row_value_of(menu_option_type *o, struct ui_row *row, u32 n);
   void row_value(menu_option_type *o, struct ui_row *row)
   {
+    row_value_of(o, row, o->current_option ? *o->current_option : 0);
+  }
+
+  void row_value_of(menu_option_type *o, struct ui_row *row, u32 n)
+  {
+    const char *bar = strchr((const char *)o->display_string, '|');
+    /* a thing to do or a page: what enter does, after the name's '|' */
+    if(bar)
+      snprintf(row->value, sizeof(row->value), "%s", bar + 1);
+    /* Cheats: how many of its codes are on */
+    if(o->action_function == menu_cheats)
+    {
+      if(nspire_cheats_count())
+        snprintf(row->value, sizeof(row->value), "%d on", nspire_cheats_on_count());
+      else
+        snprintf(row->value, sizeof(row->value), "None usable");
+    }
+    /* r19: Link's tile says the link's state now (enter links or unlinks) */
+    if(o->action_function == menu_link)
+    {
+      enum link_state ls = nspire_link_state();
+      const char *st = nspire_link_status(), *player = st ? strstr(st, "player ") : NULL;
+      /* (a third of the width at most: the band says the rest, link_help_now) */
+      snprintf(row->value, sizeof(row->value), "%s", ls == LINK_LINKED ? "Linked" : ls == LINK_LOOKING ? "Waiting" :
+       nspire_usbpad_name() ? "Controller in" : nspire_link_swap_hint() ? "Swap ends" :
+       nspire_link_cable_present() ? "Ready" : "No cable");
+      /* (linked: which player this one is) */
+      if(ls == LINK_LINKED && player && player[7] >= '1' && player[7] <= '4')
+        snprintf(row->value, sizeof(row->value), "Player %c", player[7]);
+    }
     if(o->option_type & NUMBER_SELECTION_OPTION)
     {
       row->kind = UI_ROW_PICK;
-      snprintf(row->value, sizeof(row->value), "%u", *o->current_option);
+      if(o->current_option == &frameskip_value)
+      {
+        /* what the number does depends on the frame skip: the most in a row, or so many of each n + 1 */
+        if(!n)
+          snprintf(row->value, sizeof(row->value), "None");
+        else if(current_frameskip_type == auto_frameskip)
+          snprintf(row->value, sizeof(row->value), "%u in a row", n);
+        else if(current_frameskip_type == manual_frameskip)
+          snprintf(row->value, sizeof(row->value), "%u of every %u", n, n + 1);
+        else
+          snprintf(row->value, sizeof(row->value), "%u (skip off)", n);
+      }
+      else if(o->current_option == &nspire_rom_buffer_size_choice)
+        snprintf(row->value, sizeof(row->value), "%u MB", n < 2 ? 2 : n);
+      else
+        snprintf(row->value, sizeof(row->value), "%u", n);
     }
     else if(o->option_type & STRING_SELECTION_OPTION)
     {
       const char *const *names = (const char *const *)o->options;
-      u32 picked = *o->current_option;
+      u32 picked = n < o->num_options ? n : 0;
       if(option_is_switch(o))
       {
         row->kind = UI_ROW_SWITCH;
-        row->on = picked == 1;
+        row->on = (picked == 1) != !strcmp(names[0], "On");   /* (switch_is_on, for the value n) */
         return;
       }
       row->kind = UI_ROW_PICK;
-      snprintf(row->value, sizeof(row->value), "%s", names[picked]);
+      if(o->current_option == &nspire_autosave)
+      {
+        /* "every 2 min" -> "2 min", "every minute" -> "1 min" */
+        const char *t = names[picked];
+        if(!strncmp(t, "every ", 6))
+          t += 6;
+        snprintf(row->value, sizeof(row->value), "%s", !strcmp(t, "minute") ? "1 min" : t);
+      }
+      else
+        snprintf(row->value, sizeof(row->value), "%s", names[picked]);
       row->value[0] = (char)toupper((unsigned char)row->value[0]);
     }
     else if(o->option_type & SUBMENU_OPTION)
       row->kind = UI_ROW_SUBMENU;
+    else if(o->action_function == menu_controls || o->action_function == menu_cheats ||
+     o->action_function == menu_controller_status ||
+     o->action_function == menu_rom_manager || o->action_function == menu_bluetooth)
+      row->kind = UI_ROW_SUBMENU;   /* a screen of its own: the same mark as a page */
     else
       row->kind = UI_ROW_ACTION;
   }
 
-  /* The main menu's picture: the slot's state for Load state (looked up
-   * once the slot has stayed picked for a sixth of a second), else the
-   * game as it was paused. */
+  /* What is under the picked word of the row, when menu() draws it: Quit says what it does to the game (SETTINGS:
+   * its tiles, draw_menu_ui; SAVES and GAMES draw themselves). */
   void main_picture(menu_option_type *o)
   {
-    int slot = (int)savestate_slot;
+    view.help = NULL;
+    if(!first_load && o->action_function == menu_quit)
+      view.help = nspire_save_on_exit ? "The game is saved first." : "Save on quit is off: save first.";
+  }
 
-    view.picture = first_load ? NULL : paused_picture;
-    view.pic_empty = "No game";
-    view.pic_head[0] = view.pic_sub[0] = 0;
-    view.help = o->help_string;
-    if(first_load)
-      return;
-
-    if(o->line_number == SAVE_SLOT_LINE)
+  /* ui18: how many columns each of a page's tiles fits (3, 2 or 1: a row of its own) with every value it can
+   * show, measured once a page (fit_for: the page they are for; choose_menu forgets it) */
+  static u8 option_fit[UI_MAX_ROWS];
+  static menu_type *fit_for;
+  static u32 view_option[UI_MAX_ROWS];   /* the option each of view.rows is */
+  int option_tile_fit(menu_option_type *o)
+  {
+    struct ui_row r;
+    char label[48];
+    u32 n, count = (o->option_type & STRING_SELECTION_OPTION) ? o->num_options : 1;
+    int fit = 3, f;
+    row_label((const char *)o->display_string, label, sizeof(label));
+    if(o->current_option == &frameskip_value)
     {
-      int target = nspire_save_target();
-      if(target < 0)
-        snprintf(view.pic_head, sizeof(view.pic_head), "All 1000 slots are used");
-      else
-        snprintf(view.pic_head, sizeof(view.pic_head), "Save to slot %03d", target);
-      snprintf(view.pic_sub, sizeof(view.pic_sub), "%s", nspire_auto_increment ? "A new slot" :
-       states_exists(target) ? "Replaces the state there" : "An empty slot");
-      view.help = nspire_auto_increment ?
-       "Saves the game as it is now. Each save gets its own slot (Saving page)." :
-       "Saves the game as it is now. Left/right pick the slot.";
-    }
-    else if(o->line_number == LOAD_SLOT_LINE)
-    {
-      int count = states_count(), newest = states_newest();
-      if(slot != slot_picture_for)
+      /* its words depend on the frame skip: each form at its longest */
+      static const char *const forms[] = { "99 in a row", "99 of every 100", "99 (skip off)" };
+      for(n = 0; n < 3; n++)
       {
-        if(slot != slot_waiting)
-        {
-          slot_waiting = slot;
-          slot_picked_at = nspire_ticks();
-        }
-        if(!states_exists(slot) || nspire_ticks() - slot_picked_at >= NSPIRE_TICK_HZ / 6)
-        {
-          slot_picture_has = states_exists(slot) && states_picture(slot, slot_picture);
-          slot_picture_for = slot;
-          view.version++;
-        }
+        f = ui_tile_fit(label, forms[n], 1);
+        fit = f < fit ? f : fit;
       }
-      view.picture = slot_picture_for == slot && slot_picture_has ? slot_picture : NULL;
-      view.pic_empty = !states_exists(slot) ? "Empty slot" : slot_picture_for == slot ? "No picture" : "";
-      snprintf(view.pic_head, sizeof(view.pic_head), "Slot %03d%s", slot,
-       slot == newest ? " " UI_DOT " newest" : "");
-      if(count)
-        snprintf(view.pic_sub, sizeof(view.pic_sub), "%d state%s " UI_DOT " " UI_ARROW_L " " UI_ARROW_R
-         " picks one", count, count == 1 ? "" : "s");
-      else
-        snprintf(view.pic_sub, sizeof(view.pic_sub), "No states yet");
-      view.help = "Goes back to that moment. Anything since is lost unless you save first.";
+      return fit;
     }
+    for(n = 0; n < count; n++)
+    {
+      memset(&r, 0, sizeof(r));
+      /* a number's longest is its largest */
+      row_value_of(o, &r, (o->option_type & NUMBER_SELECTION_OPTION) ? o->num_options - 1 : n);
+      /* (the chevrons' room: only a value changed between them, a range) */
+      f = ui_tile_fit(label, r.kind == UI_ROW_SWITCH ? (r.on ? "On" : "Off") : r.value,
+                      r.kind == UI_ROW_PICK && count > CYCLE_MAX);
+      fit = f < fit ? f : fit;
+    }
+    return fit;
+  }
+
+  /* r19: Settings > Link's band, as the link stands: what enter does now, what to do first, or why the link
+   * stopped (one line of 40 characters: until r19 a sentence of twice that, the same whatever the tile said). */
+  const char *link_help_now()
+  {
+    enum link_state ls = nspire_link_state();
+    const char *st = nspire_link_status();
+    if(ls == LINK_LINKED)
+      return "Enter unlinks.";
+    if(ls == LINK_LOOKING)
+      return "Waiting: pick Link on the other one.";
+    if(nspire_usbpad_name())
+      return "A controller is in the port.";
+    if(nspire_link_swap_hint())
+      return "Turn the cable round: swap its ends.";
+    if(st && strcmp(st, "Not linked") && strlen(st) <= 38)
+      return st;
+    if(nspire_link_cable_present())
+      return "Enter links. Pick Link on both.";
+    return "Plug in the cable, pick Link on both.";
+  }
+
+  /* The band of the sound's tiles: what plays the sound now. Bluetooth headphones taking it say so (the adapter's
+   * state otherwise); both playing (Output Auto), both named, the headphones' name cut to the band. (Until r19
+   * the Sound page's.) */
+  const char *sound_help_now()
+  {
+    static char text[64];
+    const char *bt = nspire_bt_glue_audio_summary(), *name = nspire_bt_glue_headphones_name();
+    if(name && nspire_audio_output == NSPIRE_OUTPUT_AUTO && nspire_usbaudio_streaming())
+      snprintf(text, sizeof(text), "USB + Bluetooth: %.21s", name);
+    else
+      snprintf(text, sizeof(text), "%.63s", bt && nspire_audio_output != NSPIRE_OUTPUT_USB ? bt : nspire_audio_summary());
+    return text;
   }
 
   /* Draws the menu when something on it changed. */
   void draw_menu_ui()
   {
-    static char title[160], tags[96];
-    int page = settings_page_of(current_menu);
+    static char title[160], tags[96], last_help[64];
+    /* the top row with SETTINGS picked: its tiles are under it already, none picked (down or enter: into them) */
+    int on_row = current_menu == &main_menu && current_option->sub_menu == &settings_menu;
+    menu_type *shown = on_row ? &settings_menu : current_menu;
+    int page = page_of(shown);
     u32 n, last_line = 0;
 
-    view.page = page;
-    view.tabs = settings_tabs;
-    view.tab_count = settings_count;
+    picture_sync();
+    view.page = page < 0 ? -1 : 0;
+    view.tabs = page < 0 ? NULL : &page_titles[page];
+    view.tab_count = 0;
     view.count = 0;
     view.picked = 0;
     view.status = menu_status;
-    view.capturing = capturing;
     view.editing = editing;
+    view.nav_focus = 1;   /* (the top row's own screen, Quit's: the arrows are on the row) */
+    view.nav = NULL;
+    view.nav_count = view.nav_on = 0;
+    if(shown == &settings_menu)
+    {
+      /* Settings: the screen under the top row, drawn with the row (SETTINGS its first word) */
+      if(!first_load)
+        nspire_cheats_look();
+      nav_publish();
+      view.nav = nav_names;
+      view.nav_count = nav_count;
+      view.nav_focus = on_row;
+      /* (a file from before r19 with the Sound switch off: the volume is 0) */
+      if(!nspire_audio_enabled)
+      {
+        nspire_audio_volume = 0;
+        nspire_audio_enabled = 1;
+      }
+    }
     view.about = current_menu == &about_menu;
     view.no_game = first_load;
     view.picture = NULL;
     view.pic_empty = NULL;
     view.pic_head[0] = view.pic_sub[0] = 0;
-    view.help = current_option->help_string;
+    view.help = on_row ? "" : (const char *)current_option->help_string;
+    if(current_option->action_function == menu_link)
+      view.help = link_help_now();
+    if(!on_row && current_option->current_option == (u32 *)&nspire_audio_volume)
+      view.help = sound_help_now();
+    if(!on_row && current_option->current_option == &picture_pick)
+      view.help = picture_help[picture_pick % 3];
     if(first_load)
       snprintf(title, sizeof(title), "gpSP");
     else
       ui_game_title(gamepak_filename, title, sizeof(title), tags, sizeof(tags));
-    view.title = title;
+    view.title = view.page >= 0 ? view.tabs[0] : title;
+    /* a page says where it is, as a path: "SETTINGS / PICTURE", "SETTINGS / SYSTEM / ABOUT" */
+    view.from = page <= 0 ? NULL : current_menu == &about_menu ? "Settings/More" : "Settings";
 
     memset(view.rows, 0, sizeof(view.rows));
-    for(n = 0; n < current_menu->num_options && view.count < UI_MAX_ROWS; n++)
+    for(n = 0; n < shown->num_options && view.count < UI_MAX_ROWS; n++)
     {
-      menu_option_type *o = current_menu->options + n;
+      menu_option_type *o = shown->options + n;
       struct ui_row *row = &view.rows[view.count];
 
       if(option_hidden(o))
         continue;
       if(o == current_option)
         view.picked = view.count;
-      if(view.count && o->line_number > last_line + 1 && page < 0)
+      view_option[view.count] = n;
+      if(view.count && o->line_number > last_line + 1 && view.page < 0)
         row->gap_before = 1;
       last_line = o->line_number;
 
-      if(o->option_type & KEY_BINDING_OPTION)
+      if(view.page < 0)
       {
-        u32 action = o->num_options;
-        snprintf(row->label, sizeof(row->label), "%s", action_names[action]);
-        if(key_bindings[action][0].key)
-          binding_name(key_bindings[action][0], row->value, sizeof(row->value));
-        if(key_bindings[action][1].key)
-          binding_name(key_bindings[action][1], row->value2, sizeof(row->value2));
-        row->kind = UI_ROW_KEYS;
-        row->key_column = (s8)key_column;
-      }
-      else if(page < 0)
-      {
-        /* the main menu: short names; the slot lines show their slot */
-        snprintf(row->label, sizeof(row->label), "%s", o->display_string);
+        /* the top row's tabs: their names */
+        row_label((const char *)o->display_string, row->label, sizeof(row->label));
         row->kind = UI_ROW_ACTION;
-        if(o->line_number == SAVE_SLOT_LINE)
-          snprintf(row->label, sizeof(row->label), "Save state");
-        else if(o->line_number == LOAD_SLOT_LINE)
-          snprintf(row->label, sizeof(row->label), "Load state");
-        if(o->line_number == SAVE_SLOT_LINE && !first_load)
-        {
-          int target = nspire_save_target();
-          if(target >= 0)
-            snprintf(row->value, sizeof(row->value), "%03d", target);
-          row->kind = nspire_auto_increment ? UI_ROW_ACTION : UI_ROW_PICK;
-        }
-        else if(o->line_number == LOAD_SLOT_LINE && !first_load)
-        {
-          if(states_count())
-            snprintf(row->value, sizeof(row->value), "%03u", savestate_slot);
-          else
-            snprintf(row->value, sizeof(row->value), "none");
-          row->kind = UI_ROW_PICK;
-        }
       }
       else
       {
@@ -2939,14 +2787,56 @@ u32 menu(u16 *original_screen)
       view.count++;
     }
 
-    if(page < 0)
+    /* ui18: a page's tiles: three columns when every one fits a third of the width with every value it can
+     * show, else two; one that doesn't fit half takes a row of its own */
+    view.cols = 0;
+    if(view.page >= 0)
+    {
+      if(fit_for != shown)
+      {
+        fit_for = shown;
+        for(n = 0; n < shown->num_options && n < UI_MAX_ROWS; n++)
+          option_fit[n] = (u8)option_tile_fit(shown->options + n);
+      }
+      view.cols = 3;
+      for(n = 0; n < (u32)view.count; n++)
+        if(option_fit[view_option[n]] < 3)
+          view.cols = 2;
+      for(n = 0; n < (u32)view.count; n++)
+        view.rows[n].tile = option_fit[view_option[n]] < 2 ? UI_TILE_WIDE : 0;
+    }
+
+    if(on_row)
+      view.picked = -1;
+    if(view.page < 0)
       main_picture(current_option);
 
-    if(!menu_redraw && !memcmp(&view, &last_view, sizeof(view)) && !strcmp(menu_status, last_status))
+    /* A picked cell whose name or value is too long for it scrolls in it, counted from when it (or its value)
+     * last changed, in 30ths of a second (how far it moves at a time). Nothing else on a page moves: while no
+     * cell is too long the time stays 0 and an unchanged page isn't drawn again. */
+    {
+      static menu_option_type *scroll_option;
+      static u32 scroll_value, scroll_at;
+      static int scroll_editing;
+      u32 now = nspire_ticks(), value = current_option->current_option ? *current_option->current_option : 0;
+      if(scroll_option != current_option || scroll_value != value || scroll_editing != editing || menu_redraw)
+      {
+        scroll_option = current_option;
+        scroll_value = value;
+        scroll_editing = editing;
+        scroll_at = now;
+      }
+      view.picked_ms = ui_menu_scrolls ?
+       (unsigned)((now - scroll_at) * 30 / NSPIRE_TICK_HZ) * 1000 / 30 : 0;
+    }
+
+    if(!menu_redraw && !memcmp(&view, &last_view, sizeof(view)) && !strcmp(menu_status, last_status) &&
+     !strcmp(view.help ? view.help : "", last_help))
       return;
     ui_menu_draw(&view);
     last_view = view;
     snprintf(last_status, sizeof(last_status), "%s", menu_status);
+    snprintf(last_help, sizeof(last_help), "%.63s", view.help ? view.help : "");
     menu_redraw = 0;
   }
 #endif
@@ -2956,116 +2846,21 @@ u32 menu(u16 *original_screen)
     if(new_menu == NULL)
       new_menu = &main_menu;
 
-    clear_screen(COLOR_BG);
-
-#if !defined(GP2X_BUILD) && !defined(NSPIRE_BUILD)
-    blit_to_screen(original_screen, 240, 160, 230, 40);
-#endif
-
     current_menu = new_menu;
     current_option = new_menu->options;
     current_option_num = 0;
-#if defined(NSPIRE_LIBRETRO)
     editing = 0;
+#if defined(NSPIRE_LIBRETRO)
+    fit_for = NULL;   /* (ui18: its tiles measured again: values can differ from one opening to the next) */
+#endif
     if(option_hidden(current_option))
     {
       current_option_num = next_visible(0, 1);
       current_option = new_menu->options + current_option_num;
     }
     menu_redraw = 1;
-#endif
     if(current_menu->init_function)
      current_menu->init_function();
-  }
-
-  void clear_help()
-  {
-    for(i = 0; i < 6; i++)
-    {
-      print_string_pad(" ", COLOR_BG, COLOR_BG, 8, 210 + (i * 10), 70);
-    }
-  }
-
-  void print_help_wrapped(const char *text)
-  {
-    const u32 max_lines = 6;
-    const u32 max_cols = 50;
-    u32 line_index = 0;
-    const char *p = text ? text : "";
-
-#if defined(NSPIRE_HOST)
-    /* For the PC tests: the screen has room for 3 lines of 50 under the
-     * options, so a help text must fit them. */
-    {
-      const char *q;
-      u32 lines = 1, col = 0, too_wide = 0;
-      for (q = p; *q; q++)
-        if (*q == '\n')
-        {
-          lines++;
-          col = 0;
-        }
-        else if (++col > max_cols)
-          too_wide = 1;
-      if (q > p && q[-1] == '\n')
-        lines--;
-      if (too_wide || lines > 3)
-      {
-        fprintf(stderr, "gpsp-host: help text too long: ");
-        for (q = p; *q; q++)
-          fputc(*q == '\n' ? '|' : *q, stderr);
-        fputc('\n', stderr);
-      }
-    }
-#endif
-
-    while (*p && line_index < max_lines)
-    {
-      const char *start = p;
-      u32 len = 0;
-      s32 last_space = -1;
-      char line_buffer_local[96];
-
-      if (*p == '\n')
-      {
-        line_index++;
-        p++;
-        continue;
-      }
-
-      while (p[len] && p[len] != '\n' && len < max_cols)
-      {
-        if (p[len] == ' ')
-          last_space = (s32)len;
-        len++;
-      }
-
-      if (p[len] && p[len] != '\n' && len == max_cols && last_space >= 0)
-      {
-        len = (u32)last_space;
-      }
-
-      while (len && start[len - 1] == ' ')
-        len--;
-
-      memcpy(line_buffer_local, start, len);
-      line_buffer_local[len] = 0;
-      print_string_pad(line_buffer_local, COLOR_HELP_TEXT, COLOR_BG, 8,
-       210 + (line_index * 10), 70);
-      line_index++;
-
-      p = start + len;
-      while (*p == ' ')
-        p++;
-      if (*p == '\n')
-        p++;
-    }
-
-    while (line_index < max_lines)
-    {
-      print_string_pad(" ", COLOR_BG, COLOR_BG, 8, 210 + (line_index * 10), 70);
-      line_index++;
-    }
   }
 
 #if defined(NSPIRE_LIBRETRO)
@@ -3079,247 +2874,209 @@ u32 menu(u16 *original_screen)
   menu_update_clock();
   video_resolution_large();
 
-#ifndef NSPIRE_BUILD
-#ifndef GP2X_BUILD
-  SDL_LockMutex(sound_mutex);
-#endif
-  SDL_PauseAudio(1);
-
-#ifndef GP2X_BUILD
-  SDL_UnlockMutex(sound_mutex);
-#endif
-#endif
-
   if(gamepak_filename[0] == 0)
-  {
     first_load = 1;
-    memset(original_screen, 0x00, 240 * 160 * 2);
-    print_string_ext("No game loaded yet.", 0xFFFF, 0x0000,
-     60, 75,original_screen, 240, 0, 0, FONT_HEIGHT);
-  }
-#if defined(NSPIRE_LIBRETRO)
-  /* The paused game, behind the main menu and beside it. */
+  /* The paused game as it stands: Resume's picture (ui_backdrop_picture). */
   if(first_load)
     ui_backdrop_clear();
   else
-  {
     ui_backdrop_make(original_screen, 240);
-    ui_scale(paused_picture, STATE_PIC_W, STATE_PIC_H, original_screen, 240, 160, 240);
-  }
-#endif
 
   choose_menu(&main_menu);
-
-  for(i = 0; i < 10; i++)
+  nspire_save_pick(-1);
+  states_yield = keys_down_now;   /* a key stops the look-ups of files */
+  /* r16: saves go where Saving's "Saves on" says, while that place can hold them */
+  place = nspire_saves_on == PLACE_DRIVE && nspire_places_ready() ? PLACE_DRIVE : PLACE_CALCULATOR;
+  settings_pick = 0;   /* Settings' tiles: the arrows go to the first (Volume) */
+  if(first_load)
   {
-    if(i >= num_cheats)
-    {
-      sprintf(cheat_format_str[i], "cheat %d (none loaded)", i);
-    }
+    /* r19: opened from the games' grid without a game (an arrow left GAMES, or esc on the row): the word the
+     * arrows went to; else GAMES, the arrows on the row */
+    if(nspire_list_nav_exit || nspire_list_left_by_esc)
+      list_left();
     else
-    {
-      sprintf(cheat_format_str[i], "cheat %d (%s): %%s", i,
-       cheats[i].cheat_name);
-    }
+      nav_to(tab_of(menu_load));
+  }
+  else
+  {
+    /* a game paused: its saves, the arrows on their first tile, Resume (enter goes back to the game) */
+    nav_to(tab_of(menu_saves));
+    saves_nav = 0;
   }
 
-  //current_menu->init_function();
-
   while(repeat)
-  {
-#if defined(NSPIRE_LIBRETRO)
-    refresh_slot_lines();
-    current_menu->init_function();
-    draw_menu_ui();
-    update_at_vblank();
-#else
-    display_option = current_menu->options;
-#ifdef NSPIRE_BUILD
-	clear_screen(COLOR_BG);
-#endif
-    current_menu->init_function();
-	for(i = 0; i < current_menu->num_options; i++, display_option++)
     {
-      u32 line = display_option->line_number;
-
-      if(display_option->option_type & NUMBER_SELECTION_OPTION)
+      /* r19: SAVES and GAMES draw themselves under the same row and take the arrows until they leave their word,
+       * something is picked or esc is pressed (nspire_saves_tab, load_file) */
+      if(current_menu == &main_menu && (current_option->action_function == menu_load ||
+       current_option->action_function == menu_saves))
       {
-        sprintf(line_buffer, display_option->display_string,
-         *(display_option->current_option));
+        current_option->action_function();
+        continue;
       }
-      else
-
-      if(display_option->option_type & (STRING_SELECTION_OPTION))
+      current_menu->init_function();
+      /* (r19: the picked tile isn't shown any more, Saving's Saves on with the drive pulled: the next
+       * one that is; enter changed the hidden one) */
+      if(page_of(current_menu) >= 0 && current_menu != &about_menu && option_hidden(current_option))
       {
-        sprintf(line_buffer, display_option->display_string,
-         ((char **)display_option->options)[*(display_option->current_option)]);
+        current_option_num = next_visible(current_option_num, 1);
+        current_option = current_menu->options + current_option_num;
+        editing = 0;
       }
-      else
+      draw_menu_ui();
+      if(opened_at)
       {
-        strcpy(line_buffer, display_option->display_string);
+        states_menu_note("paused menu opened (its picture, the first draw)", nspire_ticks() - opened_at);
+        states_memory_look("the paused menu", 0);   /* (save17: the memory free, every 10 s at most) */
+        opened_at = 0;
       }
+      update_at_vblank();
 
-      if(display_option == current_option)
-      {
-#ifdef NSPIRE_BUILD
-        current_option_y = (line * 10) + 40;
-#endif
-        print_string_pad(line_buffer, COLOR_ACTIVE_ITEM, COLOR_BG, 10,
-         (line * 10) + 40, 41);
-      }
-      else
-      {
-        print_string_pad(line_buffer, COLOR_INACTIVE_ITEM, COLOR_BG, 10,
-         (line * 10) + 40, 41);
-      }
-    }
-
-#ifdef NSPIRE_BUILD
-    /* What the last action did, until the next key. */
-    if(menu_status[0])
-    {
-      clear_help();
-      print_string_pad(menu_status, COLOR_ACTIVE_ITEM, COLOR_BG, 8, 210, 70);
-    }
-    else
-#endif
-    print_help_wrapped(current_option->help_string);
-
-    flip_screen();
-#ifdef NSPIRE_BUILD
-	update_at_vblank();
-#endif
-#endif
-
-    gui_action = get_gui_input();
-#ifdef NSPIRE_BUILD
-    if(gui_action != CURSOR_NONE)
-      menu_status[0] = 0;
-    /* esc goes back, like the menu key. */
-    if(gui_action == CURSOR_BACK)
-      gui_action = CURSOR_EXIT;
-#endif
-#if defined(NSPIRE_LIBRETRO)
-    if(settings_page_of(current_menu) >= 0)
-    {
-      int page = settings_page_of(current_menu), turn = 0;
-      int keys = (current_option->option_type & KEY_BINDING_OPTION) != 0;
-      int pick = (current_option->option_type & (NUMBER_SELECTION_OPTION |
-       STRING_SELECTION_OPTION)) != 0;
-
-      /* tab (shift+tab back), or left/right when no line is picked, turn
-       * the pages (once per press: holding doesn't fly through them) */
-      if(key_pressed(KEY_TAB))
-        turn = key_down(KEY_SHIFT) ? -1 : 1;
-      else if(!editing && (gui_action == CURSOR_LEFT || gui_action == CURSOR_RIGHT))
-      {
-        if(gui_repeat_count())
-          continue;
-        turn = gui_action == CURSOR_RIGHT ? 1 : -1;
-      }
-      if(turn)
-      {
-        page = (page + settings_count + turn) % settings_count;
+      gui_action = get_gui_input();
+      if(gui_action != CURSOR_NONE)
         menu_status[0] = 0;
-        choose_menu(settings_pages[page]);
-        continue;
-      }
+      /* esc goes back, like the menu key. */
+      if(gui_action == CURSOR_BACK)
+        gui_action = CURSOR_EXIT;
 
-      if(!editing && gui_action == CURSOR_SELECT && (pick || keys))
+      if(page_of(current_menu) >= 0)
       {
-        if(option_is_switch(current_option))
+        int pick = (current_option->option_type & (NUMBER_SELECTION_OPTION |
+         STRING_SELECTION_OPTION)) != 0;
+
+        if(!editing && gui_action == CURSOR_SELECT && pick)
         {
-          *current_option->current_option ^= 1;
-          if(current_option->passive_function)
-            current_option->passive_function();
-          continue;
-        }
-        editing = 1;
-        key_column = 0;
-        edit_from = pick ? *current_option->current_option : 0;
-        continue;
-      }
-      if(!editing && gui_action == CURSOR_CLEAR)
-        continue;
-      if(editing)
-      {
-        if(gui_action == CURSOR_EXIT)
-        {
-          /* esc: a value goes back to what it was; keys stay as set */
-          if(pick && *current_option->current_option != edit_from)
+          /* r19: a setting of a few values: enter is the next one (a switch flips); a range is changed
+           * between chevrons, by the arrows */
+          if((current_option->option_type & STRING_SELECTION_OPTION) && current_option->num_options <= CYCLE_MAX)
           {
-            *current_option->current_option = edit_from;
+            u32 count = current_option->num_options, to = (*current_option->current_option + 1) % count;
+            /* (manual frame skip isn't offered: a file that has it keeps it until it is changed) */
+            if(current_option->current_option == (u32 *)&current_frameskip_type && to == manual_frameskip)
+              to = (to + 1) % count;
+            *current_option->current_option = to;
             if(current_option->passive_function)
               current_option->passive_function();
+            continue;
           }
-          editing = 0;
+          editing = 1;
+          edit_from = *current_option->current_option;
           continue;
         }
-        if(gui_action == CURSOR_SELECT && !keys)
+        if(editing)
         {
-          editing = 0;
-          continue;
+          if(gui_action == CURSOR_EXIT)
+          {
+            /* esc: a value goes back to what it was */
+            if(*current_option->current_option != edit_from)
+            {
+              *current_option->current_option = edit_from;
+              if(current_option->passive_function)
+                current_option->passive_function();
+            }
+            editing = 0;
+            continue;
+          }
+          if(gui_action == CURSOR_SELECT)
+          {
+            editing = 0;
+            continue;
+          }
+          /* up/down keep the value and move on */
+          if(gui_action == CURSOR_UP || gui_action == CURSOR_DOWN)
+            editing = 0;
         }
-        /* up/down keep the value and move on */
-        if(gui_action == CURSOR_UP || gui_action == CURSOR_DOWN)
-          editing = 0;
       }
-    }
-#endif
+
+      if(current_menu == &main_menu)
+      {
+        int on_settings = current_option->sub_menu == &settings_menu;
+
+        /* the arrows on the top row: left and right along it; down or enter into SETTINGS' tiles (they are under
+         * it already); enter on Quit quits; esc back to the game (without one: to Quit) */
+        switch(gui_action)
+        {
+          case CURSOR_RIGHT:
+          case CURSOR_LEFT:
+            current_option_num = next_visible(current_option_num, gui_action == CURSOR_RIGHT ? 1 : -1);
+            current_option = current_menu->options + current_option_num;
+            break;
+
+          case CURSOR_DOWN:
+            if(on_settings)
+              settings_open();
+            break;
+
+          case CURSOR_EXIT:
+            tabs_esc();
+            break;
+
+          case CURSOR_SELECT:
+            menu_redraw = 1;
+            if(on_settings)
+              settings_open();
+            else if(current_option->option_type & ACTION_OPTION)
+              current_option->action_function();
+            break;
+
+          default:
+            break;
+        }
+        continue;
+      }
 
     switch(gui_action)
     {
+      /* ui18: a page is tiles: the arrows move among them (nspire_ui_screens.h, ui_tile_step); enter starts
+       * changing the picked value (a switch flips), left and right then change it, enter keeps it, esc puts it
+       * back (r16: a list, up and down moved, left and right changed the value at once) */
       case CURSOR_DOWN:
-#if defined(NSPIRE_LIBRETRO)
-        current_option_num = next_visible(current_option_num, 1);
-#else
-        current_option_num = (current_option_num + 1) %
-          current_menu->num_options;
-#endif
-
-        current_option = current_menu->options + current_option_num;
-        clear_help();
-        break;
-
       case CURSOR_UP:
-#if defined(NSPIRE_LIBRETRO)
-        current_option_num = next_visible(current_option_num, -1);
-#else
-        if(current_option_num)
-          current_option_num--;
-        else
-          current_option_num = current_menu->num_options - 1;
-#endif
-
-        current_option = current_menu->options + current_option_num;
-        clear_help();
-        break;
-
       case CURSOR_RIGHT:
       case CURSOR_LEFT:
-#ifdef NSPIRE_BUILD
-        if(current_option->option_type & KEY_BINDING_OPTION)
+        if(!editing || gui_action == CURSOR_UP || gui_action == CURSOR_DOWN)
         {
-          key_column ^= 1;
+          u8 flags[UI_MAX_ROWS];
+          int k, to;
+          for(k = 0; k < view.count; k++)
+            flags[k] = view.rows[k].tile;
+          /* Settings, the screen under the top row: up from its first row of tiles is the row */
+          if(current_menu == &settings_menu && gui_action == CURSOR_UP && view.picked >= 0 &&
+           view.picked < view.count)
+          {
+            u8 row[UI_MAX_ROWS], col[UI_MAX_ROWS], span[UI_MAX_ROWS];
+            ui_tiles_place(flags, view.count, view.cols, row, col, span);
+            if(row[view.picked] == 0)
+            {
+              settings_to_row();
+              break;
+            }
+          }
+          to = ui_tile_step(flags, view.count, view.cols, view.picked,
+                            gui_action == CURSOR_LEFT ? -1 : gui_action == CURSOR_RIGHT ? 1 : 0,
+                            gui_action == CURSOR_UP ? -1 : gui_action == CURSOR_DOWN ? 1 : 0);
+          if(to >= 0 && to < view.count)
+          {
+            current_option_num = view_option[to];
+            current_option = current_menu->options + current_option_num;
+          }
           break;
         }
-#endif
         if(current_option->option_type & (NUMBER_SELECTION_OPTION |
          STRING_SELECTION_OPTION))
         {
           u32 count = current_option->num_options;
           u32 step = 1;
-#ifdef NSPIRE_BUILD
           /* Long lists (the save slots) move 10 at a time while held. */
           if(count >= 100 && gui_repeat_count() > 20)
             step = 10;
-#endif
+          /* r19: a range stops at its ends (its first value doesn't come after its last) */
+          u32 now = *current_option->current_option;
           if(gui_action == CURSOR_RIGHT)
-            *(current_option->current_option) =
-             (*current_option->current_option + step) % count;
+            now = now + step < count ? now + step : count - 1;
           else
-            *(current_option->current_option) =
-             (*current_option->current_option + count - step % count) % count;
+            now = now >= step ? now - step : 0;
+          *(current_option->current_option) = now;
 
           if(current_option->passive_function)
             current_option->passive_function();
@@ -3327,60 +3084,28 @@ u32 menu(u16 *original_screen)
         break;
 
       case CURSOR_EXIT:
-        if(current_menu == &main_menu)
-          menu_exit();
-
-#if defined(NSPIRE_LIBRETRO)
-        /* back from a settings page: on Settings */
-        if(settings_page_of(current_menu) >= 0)
+        /* back from a page: to the tile that opened it (About from More, More and Cheats from Settings);
+         * from Settings' tiles: to the top row */
+        if(current_menu == &settings_menu)
         {
-          choose_menu(&main_menu);
-          for(i = 0; i < main_menu.num_options; i++)
-            if(main_options[i].sub_menu == &graphics_sound_menu)
-            {
-              current_option_num = i;
-              current_option = main_options + i;
-            }
+          settings_to_row();
           break;
         }
-#endif
+        if(page_of(current_menu) >= 0)
+        {
+          back_to(page_parent(current_menu), current_menu);
+          break;
+        }
         choose_menu(&main_menu);
         break;
 
       case CURSOR_SELECT:
-#if defined(NSPIRE_LIBRETRO)
         /* what the line does may change any of it (a save, another
          * screen in between) */
+        /* (r19: a page whose only line isn't shown, About: enter does nothing; it left for the top row) */
+        if(option_hidden(current_option))
+          break;
         menu_redraw = 1;
-        slot_picture_for = -1;
-        if(current_option->option_type & KEY_BINDING_OPTION)
-        {
-          key_binding b;
-          capturing = 1;
-          snprintf(menu_status, sizeof(menu_status),
-           "Press the key (or two keys together). An arrow cancels.");
-          draw_menu_ui();
-          capturing = 0;
-          menu_status[0] = 0;
-          menu_redraw = 1;
-          b = key_capture();
-          if(b.key)
-            key_bindings[current_option->num_options][key_column] = b;
-          break;
-        }
-#elif defined(NSPIRE_BUILD)
-        if(current_option->option_type & KEY_BINDING_OPTION)
-        {
-          key_binding b;
-          print_string_pad("press a key (an arrow cancels)", COLOR_ACTIVE_ITEM,
-           COLOR_BG, 10 + 18 * FONT_WIDTH, current_option_y, 30);
-          flip_screen();
-          b = key_capture();
-          if(b.key)
-            key_bindings[current_option->num_options][key_column] = b;
-          break;
-        }
-#endif
         if(current_option->option_type & ACTION_OPTION)
           current_option->action_function();
 
@@ -3388,34 +3113,29 @@ u32 menu(u16 *original_screen)
           choose_menu(current_option->sub_menu);
         break;
 
-#ifdef NSPIRE_BUILD
-      case CURSOR_CLEAR:
-        if(current_option->option_type & KEY_BINDING_OPTION)
-        {
-          key_bindings[current_option->num_options][key_column].key = 0;
-          key_bindings[current_option->num_options][key_column].with = 0;
-        }
-        break;
-#endif
-
       default:
         break;
     }
   }
 
-#if defined(NSPIRE_LIBRETRO)
   ui_shown[0] = 0;
-#endif
+  nspire_save_pick(-1);
+  /* (usbsave8) left on the drive's tab: the picked slot is the calculator's again, as tab makes
+   * it. The game's keys (load, save without New slot per save) go by it, and they are the
+   * calculator's: a drive's slot number there would load or replace another state. */
+  if(place == PLACE_DRIVE)
+    savestate_slot = states_newest() >= 0 ? (u32)states_newest() : 0;
   set_gba_resolution(screen_scale);
   video_resolution_small();
   menu_get_clock_speed();
   set_clock_speed();
-#if defined(NSPIRE_LIBRETRO)
-  save_config_file();
-#endif
-#ifndef NSPIRE_BUILD
-  SDL_PauseAudio(0);
-#endif
+  /* (r19-quiet) the settings, the player's: while the USB tree is busy they wait in memory, and the game's frames
+   * write them once it is quiet, QUIET_ACT_MAX_MS at the most (nspire_host_main.c save_job_frame); the next
+   * menu's close or the exit, if sooner (nspire_usbquiet.h). The game goes on at once. */
+  if (nspire_usb_quiet_for_writes())
+    save_config_file();
+  else
+    nspire_usb_quiet_settings_later();
 
   return return_value;
 }

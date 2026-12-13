@@ -20,6 +20,7 @@ int game_list_save_order(char **names, unsigned count, const char *dir);
 void game_list_forget_order(const char *dir);
 /* A game's file got another name (the ROM manager): its place in dir's
  * order goes to the new name. */
-void game_list_rename(const char *dir, const char *old_name, const char *new_name);
+/* 1 when done or nothing to do, 0 when the order file could not be written. */
+int game_list_rename(const char *dir, const char *old_name, const char *new_name);
 
 #endif

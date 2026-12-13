@@ -1,17 +1,20 @@
 /*
  * Plays a real game with gpSP's core as the calculator runs it (the ARM
- * dynarec, both renderers and the ROM page cache, under qemu-arm), from a
+ * dynarec, video.cc and the ROM page cache, under qemu-arm), from a
  * save state or from the start, pressing keys from a script. It prints a
  * hash of every 50th frame and of the last one; tests/arm/run.sh compares
  * the settings with each other and with what a good run gave. A game that
  * jumps where no code can run (cpu.h) prints "stopped at PC" and exits 3.
  *
- *   replay ROM BIOS STATE|- ROMBUF_MB POLICY RENDERER FRAMES KEYS [PPMDIR]
+ *   replay ROM BIOS STATE|- ROMBUF_MB POLICY FRAMES KEYS [PPMDIR]
  *
  * STATE: a gpSP save state (.svs.tns, packed or not). POLICY: 0 Partial SMC,
- * 1 Classic. RENDERER: 0 video.cc, 1 legacy. KEYS: lines "FROM TO KEY..."
+ * 1 Classic. KEYS: lines "FROM TO KEY..."
  * (frames FROM to TO-1; A B SELECT START RIGHT LEFT UP DOWN R L). PPMDIR:
- * also writes those frames as pictures.
+ * also writes those frames as pictures ("-": none). SERIAL CLIENT (R4,
+ * optional): the serial mode (serial.h: 3 the Pokemon stand-in) and the
+ * multiplayer id (netplay_client_id: 1 the child, as the CX II played),
+ * nothing on the other end.
  */
 
 #include "common.h"
@@ -21,7 +24,7 @@
 #include <string.h>
 #include <zlib.h>
 
-extern u32 nspire_rom_buffer_size_choice, nspire_dynarec_ram_policy, nspire_video_renderer_choice;
+extern u32 nspire_rom_buffer_size_choice, nspire_dynarec_ram_policy;
 extern u16 *gba_screen_pixels;
 extern u32 execute_cycles;
 void init_gamepak_buffer(void);
@@ -159,19 +162,18 @@ int main(int argc, char **argv)
   const char *ppm_dir;
   int frames, frame;
 
-  if (argc < 9)
+  if (argc < 8)
   {
-    fprintf(stderr, "usage: replay ROM BIOS STATE|- ROMBUF_MB POLICY RENDERER FRAMES KEYS [PPMDIR]\n");
+    fprintf(stderr, "usage: replay ROM BIOS STATE|- ROMBUF_MB POLICY FRAMES KEYS [PPMDIR]\n");
     return 2;
   }
   nspire_rom_buffer_size_choice = atoi(argv[4]);
   nspire_dynarec_ram_policy = atoi(argv[5]);
-  nspire_video_renderer_choice = atoi(argv[6]);
-  frames = atoi(argv[7]);
-  ppm_dir = argc > 9 ? argv[9] : NULL;
-  if (!read_keys(argv[8]))
+  frames = atoi(argv[6]);
+  ppm_dir = argc > 8 && strcmp(argv[8], "-") ? argv[8] : NULL;
+  if (!read_keys(argv[7]))
   {
-    fprintf(stderr, "can't read keys %s\n", argv[8]);
+    fprintf(stderr, "can't read keys %s\n", argv[7]);
     return 2;
   }
 
@@ -197,6 +199,12 @@ int main(int argc, char **argv)
     return 2;
   }
 
+  if (argc > 10)
+  {
+    serial_mode = atoi(argv[9]);
+    netplay_client_id = atoi(argv[10]);
+    netplay_num_clients = netplay_client_id ? 0 : 1;
+  }
   for (frame = 1; frame <= frames; frame++)
   {
     write_ioreg(REG_P1, (~keys_at(frame)) & 0x3FF);
@@ -208,7 +216,11 @@ int main(int argc, char **argv)
     }
     if (frame % 50 == 0 || frame == frames)
     {
-      printf("frame %d %08x\n", frame, (unsigned)frame_hash());
+      if (argc > 10)
+        printf("frame %d %08x sio %04x rcnt %04x ie %04x\n", frame, (unsigned)frame_hash(),
+               (unsigned)read_ioreg(REG_SIOCNT), (unsigned)read_ioreg(REG_RCNT), (unsigned)read_ioreg(REG_IE));
+      else
+        printf("frame %d %08x\n", frame, (unsigned)frame_hash());
       if (ppm_dir)
         write_ppm(ppm_dir, frame);
     }

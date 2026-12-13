@@ -11,6 +11,14 @@
 
 #define CHUNK 16384
 
+extern FILE *nspire_drive_fopen(const char *, const char *) __attribute__((weak));
+static FILE *rom_fopen(const char *path, const char *mode)
+{
+  if (!strncmp(path, "usb:/", 5))
+    return nspire_drive_fopen ? nspire_drive_fopen(path, mode) : NULL;
+  return fopen(path, mode);
+}
+
 struct zip_entry
 {
   char name[256];
@@ -43,7 +51,7 @@ static u32 get32(const u8 *p)
 int zip_is_zip(const char *path)
 {
   u8 head[4];
-  FILE *f = fopen(path, "rb");
+  FILE *f = rom_fopen(path, "rb");
   int zip;
 
   if (!f)
@@ -62,12 +70,12 @@ static int has_rom_extension(const char *name)
 /* Finds the ROM through the central directory at the end of the zip (the
  * sizes are always right there, even when a file's own header leaves them
  * out). */
-static int find_rom(FILE *f, struct zip_entry *rom)
+static int find_rom(FILE *f, struct zip_entry *rom, u32 *files)
 {
   static u8 tail[22 + 0xFFFF];
   long file_size, tail_size, end = -1, i;
-  u32 count, offset, n;
-  int found = 0, by_extension = 0;
+  u32 count, offset, n, listed = 0;
+  int found = 0;
 
   if (fseek(f, 0, SEEK_END) != 0)
     return 0;
@@ -117,20 +125,23 @@ static int find_rom(FILE *f, struct zip_entry *rom)
       break;
 
     len = strlen(entry.name);
+    if (len && entry.name[len - 1] != '/')
+      listed++;
     /* A GBA ROM is at least its 192-byte header, and at most 32 MB. */
     if (!len || entry.name[len - 1] == '/' || (entry.method != 0 && entry.method != 8) ||
         entry.size < 192 || entry.size > 32 * 1024 * 1024)
       continue;
-    /* The first ROM by its extension, or else the biggest file. */
-    take = has_rom_extension(entry.name) ? !by_extension
-                                         : !by_extension && (!found || entry.size > rom->size);
-    if (take)
+    /* The first .gba or .agb: a zip without one has no ROM (ZIP-4: the
+     * biggest file was taken, and a .sav or .gb then booted as ARM code). */
+    if (has_rom_extension(entry.name) && !found)
     {
       *rom = entry;
       found = 1;
-      by_extension = has_rom_extension(entry.name);
     }
   }
+  /* A directory that ends early: more may follow. */
+  if (files)
+    *files = n < count ? listed + 1 : listed;
   return found;
 }
 
@@ -138,18 +149,31 @@ int zip_rom_name(const char *path, char *name, size_t size)
 {
   struct zip_entry rom;
   const char *slash;
-  FILE *f = fopen(path, "rb");
+  FILE *f = rom_fopen(path, "rb");
   int found;
 
   if (!f)
     return 0;
-  found = find_rom(f, &rom);
+  found = find_rom(f, &rom, NULL);
   fclose(f);
   if (!found)
     return 0;
   slash = strrchr(rom.name, '/');
   snprintf(name, size, "%s", slash ? slash + 1 : rom.name);
   return 1;
+}
+
+int zip_file_count(const char *path)
+{
+  struct zip_entry rom;
+  u32 files = 0;
+  FILE *f = rom_fopen(path, "rb");
+
+  if (!f)
+    return 0;
+  find_rom(f, &rom, &files);
+  fclose(f);
+  return (int)files;
 }
 
 zip_rom *zip_open(const char *path)
@@ -159,8 +183,8 @@ zip_rom *zip_open(const char *path)
 
   if (!zip)
     return NULL;
-  zip->f = fopen(path, "rb");
-  if (!zip->f || !find_rom(zip->f, &zip->entry) ||
+  zip->f = rom_fopen(path, "rb");
+  if (!zip->f || !find_rom(zip->f, &zip->entry, NULL) ||
       fseek(zip->f, (long)zip->entry.header_offset, SEEK_SET) != 0 ||
       fread(local, 1, 30, zip->f) != 30 || get32(local) != 0x04034B50 ||
       fseek(zip->f, (long)(get16(local + 26) + get16(local + 28)), SEEK_CUR) != 0)

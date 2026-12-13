@@ -10,9 +10,9 @@ set -eu
 FRAME=${1:-none}
 [ "$FRAME" = none ] || FRAME=$(realpath "$FRAME")
 cd "$(dirname "$0")"
-command -v nspire-gcc >/dev/null || . ~/nspire/build/env.sh
-GBA_GAMES=${GBA_GAMES:-$HOME/nspire/build/testroms/gba/games}
-export QEMU=${QEMU:-$HOME/nspire/build/tools/qemu-plugins/qemu-10.2.1/build/qemu-arm}
+command -v nspire-gcc >/dev/null || . "${NSPIRE_ENV:?put the Ndless toolchain on PATH, or set NSPIRE_ENV to a script that does}"
+GBA_GAMES=${GBA_GAMES:-}
+export QEMU=${QEMU:-$(command -v qemu-arm)}
 STATE=${2:-$GBA_GAMES/emerald_route_grass.svs.tns}
 make -s build/ui_bench >/dev/null
 python3 -I - "$FRAME" "$STATE" <<'PY'

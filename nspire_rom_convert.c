@@ -6,6 +6,8 @@
 #include "nspire_paths.h"
 #include "nspire_states.h"
 #include "nspire_zip.h"
+#include "nspire.h"
+#include "nspire_frontend.h"
 #include "streams/file_stream.h"
 
 #include <stdio.h>
@@ -15,15 +17,63 @@
 #include <zlib.h>
 
 #define CHUNK      GBZ_PAGE_SIZE   /* a .gbz page, so a read is one page */
-#define ZIP_LEVEL  6               /* as the states: nearly 9's size, faster */
-#define ZIP_DATE   0x0021          /* 1980-01-01, the zip format's first day */
+/* What a full storage says (a write came back short). */
+#define ROM_NO_ROOM rom_convert_no_room
+const char rom_convert_no_room[] = "Not enough free storage space for it.";
+
+/* How a .gbz's pages are deflated. Level 6 is what the states use: on real
+ * ROMs (Emerald, Minish Cap, Golden Sun, Advance Wars) its files are within
+ * 0.2% of level 9's, in half the time. Deflate's memory is
+ * 2^(window bits + 2) + 2^(memory level + 9) bytes: 64 KB with 13 and 6,
+ * where zlib's defaults (15 and 8) take 256 KB. A .gbz is made when memory
+ * is short (a zip that didn't fit), and on those ROMs 13 and 6 make files
+ * only 0.3% to 0.5% bigger than 15 and 8 do: a page is 32 KB, so a longer
+ * window finds little more. */
+#define GBZ_LEVEL       6
+#define GBZ_WINDOW_BITS 13
+#define GBZ_MEM_LEVEL   6
+/* gpSP maps at most 32 MB of ROM: 1024 pages. */
+#define GBZ_MAX_PAGES   1024u
 
 static u8 in_buf[CHUNK], out_buf[CHUNK];
 
-static void put16(u8 *p, u32 v)
+/* What a conversion cost, per stage in ticks (nspire_ticks), for
+ * gpsp_convert.txt.tns: no timing of inflate or deflate on the calculator
+ * existed. Written once the conversion is over, never while it runs. */
+static struct
 {
-  p[0] = (u8)v;
-  p[1] = (u8)(v >> 8);
+  u32 inflate, deflate, write, verify, total;
+  unsigned long in_bytes, out_bytes;
+} cv;
+
+/* Ms and tenths of a ms of a count of ticks. */
+#define CV_MS(t) (unsigned long)((t) * 1000ull / NSPIRE_TICK_HZ), (unsigned)((t) * 10000ull / NSPIRE_TICK_HZ % 10)
+
+static size_t timed_write(const void *p, size_t n, FILE *f)
+{
+  u32 t = nspire_ticks();
+  size_t r = fwrite(p, 1, n, f);
+  cv.write += nspire_ticks() - t;
+  return r;
+}
+
+/* A new file each time: appending has garbled files on the calculator. */
+static void convert_log(const char *path, const char *why)
+{
+  char file[600];
+  FILE *f;
+
+  nspire_save_file(file, sizeof(file), "gpsp_convert.txt.tns");
+  f = fopen(file, "w");
+  if (!f)
+    return;   /* a log only: never retried */
+  fprintf(f, "convert %s\nmodel %s\nresult %s\nlevel %d window %d memlevel %d\n", path, is_cx2 ? "CX II" : "CX",
+          why ? why : "ok", GBZ_LEVEL, GBZ_WINDOW_BITS, GBZ_MEM_LEVEL);
+  fprintf(f, "free_mb %u need_mb %u\n", (unsigned)nspire_rom_load_free_mb, (unsigned)nspire_rom_load_need_mb);
+  fprintf(f, "bytes_in %lu\nbytes_out %lu\n", cv.in_bytes, cv.out_bytes);
+  fprintf(f, "read_inflate_ms %lu.%u\ndeflate_ms %lu.%u\nwrite_ms %lu.%u\nverify_ms %lu.%u\ntotal_ms %lu.%u\n",
+          CV_MS(cv.inflate), CV_MS(cv.deflate), CV_MS(cv.write), CV_MS(cv.verify), CV_MS(cv.total));
+  fclose(f);
 }
 
 static void put32(u8 *p, u32 v)
@@ -130,6 +180,15 @@ static long source_read(struct source *s)
   return (long)n;
 }
 
+static long timed_read(struct source *s)
+{
+  u32 t = nspire_ticks();
+  long n = source_read(s);
+  cv.inflate += nspire_ticks() - t;
+  return n;
+}
+
+
 /* Closes it: 0 if everything read was right (a zip's CRC, a .gbz's). */
 static int source_close(struct source *s, u32 crc)
 {
@@ -179,127 +238,142 @@ static int file_exists(const char *path)
 
 /* ---- Writing ---- */
 
+/* The job's progress; a nonzero answer from the caller stops the job at
+ * the next page (then it ends as rom_convert_cancelled). */
+static int stop_asked;
+
+const char rom_convert_cancelled[] = "Cancelled.";
+
 static void report(rom_progress_fn progress, unsigned long done, unsigned long total)
 {
-  if (progress)
-    progress(done, total);
+  if (progress && !stop_asked && progress(done, total))
+    stop_asked = 1;
 }
 
-/* Writes what's left in out_buf after deflating: 0, or -1 if it couldn't. */
-static int write_out(FILE *f, z_stream *z)
-{
-  size_t n = CHUNK - z->avail_out;
-  if (n && fwrite(out_buf, 1, n, f) != n)
-    return -1;
-  z->next_out = out_buf;
-  z->avail_out = CHUNK;
-  return 0;
-}
+/* The page table of the .gbz being written: where each page starts in the
+ * file, and where the last one ends (32 MB of ROM is 1024 pages). */
+static u8 gbz_table[4 * (GBZ_MAX_PAGES + 1)];
 
-/* The ROM at path deflated into a zip at zip_path with the name inner. */
-static const char *write_zip(const char *path, const char *zip_path, const char *inner,
-                             rom_progress_fn progress, unsigned long *total)
+/* The ROM at path made into a .gbz at gbz_path (nspire_gbz.h): each 32 KB
+ * page deflated into its own zlib stream, or stored as it is when that
+ * doesn't make it shorter, as tools/gbz.py does. The header and the page
+ * table are written last, when the pages' lengths are known. crc gets the
+ * ROM's CRC-32. */
+static const char *write_gbz(const char *path, const char *gbz_path, rom_progress_fn progress,
+                             unsigned long *total, u32 *crc)
 {
   struct source s;
   z_stream z;
-  u8 header[46];
-  u32 crc = crc32(0, NULL, 0), name_len = (u32)strlen(inner), packed, central, rom_size;
-  const char *why = NULL;
-  long n;
-  int status = Z_OK;
+  u32 rom_size, pages, header_size, offset, page;
+  const char *why = NULL, *damaged;
   FILE *f;
 
+  *crc = crc32(0, NULL, 0);
   if (!source_open(&s, path))
   {
+    why = s.kind == ROM_ZIP ? "No GBA ROM in this zip, or it's damaged." : "Couldn't read it.";
     source_close(&s, 0);
-    return "Couldn't read it.";
+    return why;
   }
+  damaged = s.kind == ROM_ZIP ? "The zip is damaged: its ROM doesn't read back right." : "Couldn't read it.";
   rom_size = s.size;
+  if (!rom_size || rom_size > GBZ_MAX_PAGES * GBZ_PAGE_SIZE)
+  {
+    source_close(&s, 0);
+    return "It isn't a GBA ROM.";
+  }
   *total = 2ul * rom_size;
-  f = fopen(zip_path, "wb");
+  pages = (rom_size + GBZ_PAGE_SIZE - 1) / GBZ_PAGE_SIZE;
+  header_size = 32 + 4 * (pages + 1);
+  memset(&z, 0, sizeof(z));
+  /* Deflate's 70 KB, after the zip reader's 56 KB (nspire_zip.c: its
+   * 16 KB chunk, inflate's state and 32 KB window). */
+  if (deflateInit2(&z, GBZ_LEVEL, Z_DEFLATED, GBZ_WINDOW_BITS, GBZ_MEM_LEVEL, Z_DEFAULT_STRATEGY) != Z_OK)
+  {
+    source_close(&s, 0);
+    return "Not enough memory to compress it (about 130 KB).";
+  }
+  f = fopen(gbz_path, "wb");
   if (!f)
   {
+    deflateEnd(&z);
     source_close(&s, 0);
     return "Couldn't make the new file.";
   }
-  memset(&z, 0, sizeof(z));
-  if (deflateInit2(&z, ZIP_LEVEL, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK)
-  {
-    source_close(&s, 0);
-    fclose(f);
-    return "Not enough memory.";
-  }
 
-  /* The file's header; its CRC and sizes are filled in at the end. */
-  memset(header, 0, 30);
-  put32(header, 0x04034B50);
-  put16(header + 4, 20);
-  put16(header + 8, 8);
-  put16(header + 12, ZIP_DATE);
-  put16(header + 26, name_len);
-  if (fwrite(header, 1, 30, f) != 30 || fwrite(inner, 1, name_len, f) != name_len)
-    why = "Not enough space for it.";
-
-  z.next_out = out_buf;
-  z.avail_out = CHUNK;
-  while (!why && status != Z_STREAM_END)
+  /* Room for the header and the table, filled in at the end. */
+  memset(out_buf, 0, header_size);
+  if (fwrite(out_buf, 1, header_size, f) != header_size)
+    why = ROM_NO_ROOM;
+  offset = header_size;
+  put32(gbz_table, offset);
+  for (page = 0; page < pages && !why && !stop_asked; page++)
   {
-    n = source_read(&s);
-    if (n < 0)
+    long n = timed_read(&s);
+    const u8 *data = in_buf;
+    u32 length = CHUNK;
+
+    if (n <= 0)
     {
-      why = "Couldn't read it.";
+      why = damaged;
       break;
     }
-    crc = crc32(crc, in_buf, (uInt)n);
+    *crc = crc32(*crc, in_buf, (uInt)n);
+    /* The last page is padded with zeros past the end of the ROM. */
+    memset(in_buf + n, 0, CHUNK - (u32)n);
+    deflateReset(&z);
     z.next_in = in_buf;
-    z.avail_in = (uInt)n;
-    do
+    z.avail_in = CHUNK;
+    z.next_out = out_buf;
+    z.avail_out = CHUNK;
+    /* Z_STREAM_END: the whole page fit in out_buf. A page that doesn't
+     * get shorter is stored as it is (exactly CHUNK bytes means stored). */
     {
-      status = deflate(&z, n ? Z_NO_FLUSH : Z_FINISH);
-      if (status == Z_STREAM_ERROR)
-        why = "Couldn't compress it.";
-      else if (z.avail_out == 0 && write_out(f, &z))
-        why = "Not enough space for it.";
-    } while (!why && (z.avail_in || (!n && status == Z_OK)));
+      u32 t = nspire_ticks();
+      int r = deflate(&z, Z_FINISH);
+      cv.deflate += nspire_ticks() - t;
+      if (r != Z_STREAM_END)
+        z.total_out = CHUNK;
+    }
+    cv.in_bytes += (unsigned long)n;
+    if (z.total_out < CHUNK)
+    {
+      data = out_buf;
+      length = (u32)z.total_out;
+    }
+    if (timed_write(data, length, f) != length)
+      why = ROM_NO_ROOM;
+    cv.out_bytes += length;
+    offset += length;
+    put32(gbz_table + 4 * (page + 1), offset);
     report(progress, s.done, *total);
   }
-  if (!why && write_out(f, &z))
-    why = "Not enough space for it.";
-  packed = (u32)z.total_out;
   deflateEnd(&z);
-  if (source_close(&s, crc) && !why)
-    why = "Couldn't read it.";
+  /* A zip's CRC is checked here, once all of its ROM was read. */
+  if (source_close(&s, *crc) && !why && !stop_asked)
+    why = damaged;
 
-  /* The central directory: one file, then its end. */
-  central = 30 + name_len + packed;
-  memset(header, 0, sizeof(header));
-  put32(header, 0x02014B50);
-  put16(header + 4, 20);
-  put16(header + 6, 20);
-  put16(header + 10, 8);
-  put16(header + 14, ZIP_DATE);
-  put32(header + 16, crc);
-  put32(header + 20, packed);
-  put32(header + 24, rom_size);
-  put16(header + 28, name_len);
-  if (!why && (fwrite(header, 1, 46, f) != 46 || fwrite(inner, 1, name_len, f) != name_len))
-    why = "Not enough space for it.";
-  memset(header, 0, 22);
-  put32(header, 0x06054B50);
-  put16(header + 8, 1);
-  put16(header + 10, 1);
-  put32(header + 12, 46 + name_len);
-  put32(header + 16, central);
-  if (!why && fwrite(header, 1, 22, f) != 22)
-    why = "Not enough space for it.";
-  /* The file header's CRC and sizes. */
-  put32(header, crc);
-  put32(header + 4, packed);
-  put32(header + 8, rom_size);
-  if (!why && (fseek(f, 14, SEEK_SET) != 0 || fwrite(header, 1, 12, f) != 12))
-    why = "Not enough space for it.";
-  if (fclose(f) != 0 && !why)
-    why = "Not enough space for it.";
+  if (!why && !stop_asked)
+  {
+    u8 head[32];
+    memset(head, 0, sizeof(head));
+    memcpy(head, "GBZ1", 4);
+    put32(head + 4, header_size);
+    put32(head + 8, rom_size);
+    put32(head + 12, GBZ_PAGE_SIZE);
+    put32(head + 16, pages);
+    put32(head + 20, *crc);
+    if (fseek(f, 0, SEEK_SET) != 0 || fwrite(head, 1, 32, f) != 32 ||
+        fwrite(gbz_table, 1, 4 * (pages + 1), f) != 4 * (pages + 1))
+      why = ROM_NO_ROOM;
+  }
+  {
+    u32 t = nspire_ticks();
+    int bad = fclose(f) != 0;
+    cv.write += nspire_ticks() - t;
+    if (bad && !why)
+      why = ROM_NO_ROOM;
+  }
   return why;
 }
 
@@ -309,7 +383,7 @@ static const char *write_plain(const char *path, const char *out_path, rom_progr
 {
   struct source s;
   const char *why = NULL;
-  long n;
+  long n = 0;
   FILE *f;
 
   *crc = crc32(0, NULL, 0);
@@ -325,12 +399,12 @@ static const char *write_plain(const char *path, const char *out_path, rom_progr
     source_close(&s, 0);
     return "Couldn't make the new file.";
   }
-  while ((n = source_read(&s)) > 0)
+  while (!stop_asked && (n = source_read(&s)) > 0)
   {
     *crc = crc32(*crc, in_buf, (uInt)n);
     if (fwrite(in_buf, 1, (size_t)n, f) != (size_t)n)
     {
-      why = "Not enough space for it.";
+      why = ROM_NO_ROOM;
       break;
     }
     report(progress, s.done, *total);
@@ -340,26 +414,26 @@ static const char *write_plain(const char *path, const char *out_path, rom_progr
   if (source_close(&s, *crc) && !why)
     why = "It's damaged: it doesn't read back right.";
   if (fclose(f) != 0 && !why)
-    why = "Not enough space for it.";
+    why = ROM_NO_ROOM;
   return why;
 }
 
-/* Reads the new file back: a zip unpacks to the right CRC, a plain ROM has
- * it. */
+/* Reads the new file back, every page of a .gbz: it must give the ROM's
+ * bytes (their CRC-32 is crc, the one of what was read from the old file).
+ * A .gbz's header has the CRC too, and it must agree. */
 static int check_new_file(const char *path, u32 crc, unsigned long half, rom_progress_fn progress)
 {
   struct source s;
   u32 got = crc32(0, NULL, 0);
-  long n;
-  int ok, zip;
+  long n = 0;
+  int ok;
 
   if (!source_open(&s, path))
   {
     source_close(&s, 0);
     return 0;
   }
-  zip = s.kind == ROM_ZIP;
-  while ((n = source_read(&s)) > 0)
+  while (!stop_asked && (n = source_read(&s)) > 0)
   {
     got = crc32(got, in_buf, (uInt)n);
     report(progress, half + s.done, 2 * half);
@@ -367,52 +441,100 @@ static int check_new_file(const char *path, u32 crc, unsigned long half, rom_pro
   ok = n == 0 && s.done == half;
   if (source_close(&s, got))
     ok = 0;
-  /* A zip's CRC was checked as it unpacked; a plain file's is checked here. */
-  return ok && (zip || got == crc);
+  return ok && got == crc;
 }
 
 /* The last step of both: the checked file takes its name, the old one
  * goes. */
-static const char *finish(const char *path, const char *temp, const char *new_path)
+static const char *finish(const char *path, const char *temp, const char *new_path, int keep_old)
 {
   if (rename(temp, new_path) != 0)
   {
     remove(temp);
     return "Couldn't name the new file.";
   }
-  remove(path);
+  if (!keep_old)
+    remove(path);
+  nspire_file_list_touched();   /* a game folder's names changed */
   return NULL;
 }
 
+/* "dir/Game.gbz.tns" for a ROM: its game name (in a zip, the ROM's name in
+ * it) without its extension, as tools/gbz.py names it. */
+static void gbz_name(const char *path, char *gbz_path, size_t size)
+{
+  char dir[512], name[300];
+  folder_of(path, dir, sizeof(dir));
+  nspire_game_name(path, name, sizeof(name));
+  strip_extension(name);
+  snprintf(gbz_path, size, "%s%s.gbz.tns", dir, name);
+}
+
+int rom_zip_gbz_name(const char *path, char *gbz_path, size_t size)
+{
+  char inner[300];
+  if (rom_kind(path) != ROM_ZIP || !zip_rom_name(path, inner, sizeof(inner)) || !ends_with(inner, ".gba"))
+    return 0;
+  gbz_name(path, gbz_path, size);
+  return file_exists(gbz_path) ? -1 : 1;
+}
+
+int rom_convert_kept_original;
+
 const char *rom_compress(const char *path, char *new_path, size_t size, rom_progress_fn progress)
 {
-  char dir[512], inner[300], name[300], temp[700];
+  char temp[700], from[600], to[600];
   unsigned long total = 0;
   const char *why;
-  int kind = rom_kind(path);
+  u32 crc = 0, t0;
+  int kind = rom_kind(path), keep_zip;
 
-  if (kind == ROM_ZIP)
-    return "It's a zip already.";
+  rom_convert_kept_original = 0;
+  if (kind == ROM_GBZ)
+    return "It's a .gbz already.";
   if (kind == ROM_OTHER)
     return "It isn't a GBA ROM.";
-  folder_of(path, dir, sizeof(dir));
-  nspire_game_name(path, inner, sizeof(inner));
-  snprintf(name, sizeof(name), "%s", inner);
-  strip_extension(name);
-  snprintf(new_path, size, "%s%s.zip.tns", dir, name);
+  gbz_name(path, new_path, size);
   if (file_exists(new_path))
-    return "Its .zip is there already.";
+    return "Its .gbz is there already.";
   snprintf(temp, sizeof(temp), "%s.tmp", new_path);
+  /* ZIP-3: only the ROM goes into the .gbz; a zip with more in it (another
+   * ROM, a patch, a save) stays. */
+  keep_zip = kind == ROM_ZIP && zip_file_count(path) > 1;
 
-  why = write_zip(path, temp, inner, progress, &total);
-  if (!why && !check_new_file(temp, 0, total / 2, progress))
-    why = "The new file didn't check out.";
+  stop_asked = 0;
+  memset(&cv, 0, sizeof(cv));
+  t0 = nspire_ticks();
+  why = write_gbz(path, temp, progress, &total, &crc);
+  if (!why && !stop_asked)
+  {
+    u32 t = nspire_ticks();
+    int ok = check_new_file(temp, crc, total / 2, progress);
+    cv.verify = nspire_ticks() - t;
+    if (!ok && !stop_asked)
+      why = "The new file didn't check out.";
+  }
+  if (!why && stop_asked)
+    why = rom_convert_cancelled;
+  cv.total = nspire_ticks() - t0;
   if (why)
   {
+    /* The half-written temp goes first: on a full disk the log competes
+     * with it for the space. */
     remove(temp);
+    convert_log(path, why);
     return why;
   }
-  return finish(path, temp, new_path);
+  /* A zip's ROM named otherwise than .gba ("Game.agb"): its saves go by the
+   * .gbz's name, "Game.gba". */
+  nspire_game_base(path, from, sizeof(from));
+  why = finish(path, temp, new_path, keep_zip);
+  rom_convert_kept_original = !why && keep_zip;
+  nspire_game_base(new_path, to, sizeof(to));
+  if (!why && strcasecmp(from, to))
+    nspire_move_game_files(from, to);
+  convert_log(path, why);
+  return why;
 }
 
 const char *rom_uncompress(const char *path, char *new_path, size_t size, rom_progress_fn progress)
@@ -421,7 +543,9 @@ const char *rom_uncompress(const char *path, char *new_path, size_t size, rom_pr
   unsigned long total = 0;
   const char *why;
   u32 crc;
-  int kind = rom_kind(path), renamed;
+  int kind = rom_kind(path), renamed, keep_zip;
+
+  rom_convert_kept_original = 0;
 
   if (kind == ROM_PLAIN || kind == ROM_OTHER)
     return kind == ROM_PLAIN ? "It isn't compressed." : "It isn't a GBA ROM.";
@@ -441,10 +565,14 @@ const char *rom_uncompress(const char *path, char *new_path, size_t size, rom_pr
   if (file_exists(new_path))
     return "Its .gba is there already.";
   snprintf(temp, sizeof(temp), "%s.tmp", new_path);
+  keep_zip = kind == ROM_ZIP && zip_file_count(path) > 1;   /* ZIP-3 */
 
+  stop_asked = 0;
   why = write_plain(path, temp, progress, &total, &crc);
-  if (!why && !check_new_file(temp, crc, total / 2, progress))
+  if (!why && !stop_asked && !check_new_file(temp, crc, total / 2, progress) && !stop_asked)
     why = "The new file didn't check out.";
+  if (!why && stop_asked)
+    why = rom_convert_cancelled;
   if (why)
   {
     remove(temp);
@@ -455,11 +583,14 @@ const char *rom_uncompress(const char *path, char *new_path, size_t size, rom_pr
     /* Its saves go by the new name. */
     char from[600], to[600];
     nspire_game_base(path, from, sizeof(from));
-    why = finish(path, temp, new_path);
+    why = finish(path, temp, new_path, keep_zip);
+    rom_convert_kept_original = !why && keep_zip;
     nspire_game_base(new_path, to, sizeof(to));
     if (!why)
       nspire_move_game_files(from, to);
     return why;
   }
-  return finish(path, temp, new_path);
+  why = finish(path, temp, new_path, keep_zip);
+  rom_convert_kept_original = !why && keep_zip;
+  return why;
 }
