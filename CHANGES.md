@@ -1,11 +1,8 @@
-# gpSP for the TI-Nspire CX and CX II: version 2.0 beta 3
+# gpSP for the TI-Nspire CX and CX II: version 2.0
 
-Version 2.0 beta 3 is the build the About screen calls r19. It runs on the TI-Nspire CX, CX CAS and CX II
-under Ndless. (2.0 beta was the first one released; 2.0 beta 2 was never released on its own, and its
-changes are listed below with this one's.)
-
-**This is a beta.** Everything below passes the PC tests (`tests/gate.sh`) and has run on a CX CAS and a CX II,
-but not in every combination of devices. Report a freeze with the log files gpSP leaves in zgpSP_files.
+Version 2.0 is the build the About screen calls r19. It runs on the TI-Nspire CX, CX CAS and CX II
+under Ndless. Everything below passes the PC tests (`tests/gate.sh`) and has run on a CX CAS and a CX II.
+Report a freeze with the log files gpSP leaves in zgpSP_files.
 
 ## Wired controllers, sound and the USB hub
 
@@ -15,7 +12,7 @@ the controller connects, then drops a few seconds later, and the Controller page
 controller at the same time, use a Bluetooth controller: the Bluetooth dongle and the USB sound adapter on
 the hub (or Bluetooth headphones).
 
-## New in 2.0 beta 3
+## New since the November 22 release
 
 - Lower input latency. Classic Bluetooth controllers are polled every 7.5 ms and taken out of their
   power-saving mode once they are set up; Bluetooth LE controllers every 7.5 ms too. The buttons are read
@@ -39,7 +36,7 @@ the hub (or Bluetooth headphones).
 - Cheats are read from a write-protected USB drive too.
 - The program is 30 KB smaller and uses 291 KB less memory at rest.
 
-## New in 2.0 beta 2 (not released on its own)
+## Also new since the November 22 release
 
 - Bluetooth: the dongle's start is gentler. Nothing is asked of it for 1.5 s after it is plugged in, and
   nothing is written to the calculator's files while it starts. A quit with no dongle writes no Bluetooth
