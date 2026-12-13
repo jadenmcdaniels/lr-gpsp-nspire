@@ -25,6 +25,18 @@ void nspire_usbpad_start(void);
  * seconds), and lets the OS run when it asks to (a pad attaching, and now
  * and then while one is in). Cheap: under a microsecond with no pad. */
 uint32_t nspire_usbpad_keys(void);
+/* At a game's key read, also consume reports received since the last
+ * driver tick. Setup timers still run at the regular poll rate. */
+uint32_t nspire_usbpad_frame_keys(void);
+/* (2026-12-11) The late latch's (nspire_input_vblank, inside the frame's emulation): the controllers' newest
+ * report after a moment of interrupts, as frame_keys takes it, without the port's poll; the glue's own keys left
+ * as the frame read had them. */
+uint32_t nspire_usbpad_latch_keys(void);
+/* (2026-12-12) The frame's wait, about once a ms (nspire_input_wait_look): a moment of interrupts and the driver's
+ * reports taken, as the latch does. */
+void nspire_usbpad_wait_look(void);
+/* (2026-12-12) Player slot's pad (0, 1): connected, its reports decoded so far and its buttons (the latency meter). */
+int nspire_usbpad_peek(int slot, uint32_t *reports, uint32_t *buttons);
 /* gpSP posted a message of its own now, not at a key (a state written over
  * frames: nspire_host_main.c save_job_frame): the toasts wait its time. */
 void nspire_usbpad_message_posted(void);
@@ -91,6 +103,8 @@ int nspire_usbpad_exit_untouched(void);
  * the last 0.3 s, or a driver's callback inside the OS). 0 without the pad
  * driver (weak defaults: nspire_arbiter.c). */
 int nspire_usbhub_present(void);
+/* The CX II switched off the dock's supply with the OTG adapter still in. */
+int nspire_usbhub_supply_off(void);
 int nspire_usbhub_busy(void);
 /* (2026-11-18, Hub 5) the port's power was restarted under a dead hub and
  * its devices are not back yet: a drive on it is coming back. */
@@ -102,6 +116,18 @@ int nspire_usbhub_doubtful(void);
  * until 5 s after the hub's devices are offered again, the recovery gives
  * up or the hub is pulled; 0 otherwise, and where none of it runs. */
 int nspire_hub_recovering(void);
+/* (r19-usb) A hub with no power of its own (as TI's OS reads it) whose devices
+ * declare more current than it may pass on by the USB rules (a device above
+ * 100 mA, or the hub's own and its devices' sum above 500 mA): 1 while it is
+ * so, 0 otherwise (a device left, the hub self-powered or gone, an OS whose
+ * record of it is not known). Bluetooth's radio only listens then. A warning:
+ * nothing is refused. _words: the Controller page's sentence then, else NULL. */
+int nspire_usbhub_over_budget(void);
+const char *nspire_usbhub_power_words(void);
+/* (r19-usb) How many times a hub left the port by itself this run (not the adapter out, not a restart of
+ * gpSP's): such a hub counts as having no power of its own from then on; Bluetooth's "the hub lost power"
+ * counts these. _power_words also says a device on a hub that the OS dropped before offering it. */
+unsigned nspire_usbhub_lost(void);
 /* The OS's USB has stopped (nspire_usbpad_glue.c watch_stuck): it enables
  * the port for each device plugged in and never offers one again, until
  * the OTG adapter comes out. quit() restarts the calculator then (it froze

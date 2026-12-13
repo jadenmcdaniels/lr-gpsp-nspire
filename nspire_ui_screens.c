@@ -268,7 +268,7 @@ void ui_list_draw(const struct ui_list_view *v)
   else if (p && !p->folder)
   {
     /* r19: three keys in the band beside every game were too many; now only the one a player needs
-     * (its saves). V (a line a game) and tab (moves it) work as before and are in the README. */
+     * (its saves). V (a line a game) and tab (moves it) work as before and are in docs/details.md. */
     keys[n++] = "S";
     keys[n++] = "Saves";
   }
@@ -423,71 +423,6 @@ void ui_manager_draw(const struct ui_manager_view *v)
   if (v->percent >= 0)
     ui_progress(0, UI_FOOT_Y - 6, UI_W, (u32)v->percent, 100);
   snprintf(ui_shown, sizeof(ui_shown), "%s:%d", v->name, v->picked);
-  ui_present();
-}
-
-/* ---- The speed test's results ---- */
-
-#define SPEED_BAR_W 292
-#define SPEED_BAR_MS 250   /* the bar's width: 25 ms, in tenths */
-
-/* A part of the bar: tenths of ms from at, n long. */
-static void time_segment(int x, int y, unsigned at, unsigned n, u16 color)
-{
-  int x0 = x + (int)(SPEED_BAR_W * (at > SPEED_BAR_MS ? SPEED_BAR_MS : at) / SPEED_BAR_MS);
-  int x1 = x + (int)(SPEED_BAR_W * (at + n > SPEED_BAR_MS ? SPEED_BAR_MS : at + n) / SPEED_BAR_MS);
-  if (x1 > x0)
-    ui_rect(x0, y, x1 - x0, 4, color);
-}
-
-void ui_speed_draw(const struct ui_speed_view *v)
-{
-  char text[96];
-  int i, y = TOP;
-
-  ui_begin();
-  ui_ground();
-  if (v->mhz)
-    snprintf(text, sizeof(text), "CPU %u MHz", v->mhz);
-  else
-    text[0] = 0;   /* the clock isn't known (the PC): no note */
-  ui_header(v->stopped ? "Speed test (stopped)" : "Speed test", text);
-
-  /* a part every two and a half lines: its name and frames a second, the bar of a frame's time, the times */
-  for (i = 0; i < v->count; i++, y += 5 * RH / 2)
-  {
-    const struct ui_speed_part *p = &v->parts[i];
-    const struct ui_font *nf = &ui_font_small;
-    char fit[96];
-    int num_x, room;
-    snprintf(text, sizeof(text), "%u.%u", p->game_fps / 10, p->game_fps % 10);
-    num_x = X1 - ui_text_width("fps", &ui_font_small_strong) - 5 - ui_text_width(text, &ui_font_small_strong);
-    ui_text(num_x, y + BASE, text, &ui_font_small_strong, UI_TEXT);
-    ui_text_right(X1, y + BASE, "fps", &ui_font_small_strong, UI_TEXT);
-    room = num_x - 10 - X0;
-    ui_text(X0, y + BASE, ui_fit(p->name, nf, room, fit, sizeof(fit)), nf, UI_TEXT);
-    if (p->fast_forward)
-    {
-      snprintf(text, sizeof(text), "%u.%u pictures shown a second", p->drawn_fps / 10, p->drawn_fps % 10);
-      ui_text(X0, y + RH + BASE + 4, ui_fit(text, &ui_font_small, X1 - X0, fit, sizeof(fit)), &ui_font_small, UI_TEXT);
-      continue;
-    }
-    /* where a frame's time goes, against the 16.7 ms a frame has */
-    ui_rect(X0, y + 20, SPEED_BAR_W, 4, UI_RAISED);
-    time_segment(X0, y + 20, 0, p->cpu_ms, UI_TEXT);
-    time_segment(X0, y + 20, p->cpu_ms, p->gfx_ms, UI_MUTED);
-    time_segment(X0, y + 20, p->cpu_ms + p->gfx_ms, p->out_ms, UI_LINE);
-    ui_rect(X0 + SPEED_BAR_W * 167 / SPEED_BAR_MS, y + 18, 1, 8, UI_MARK);
-    /* a frame's milliseconds, each after its name and a colon, as the speed readout has them: 43 characters,
-     * 284 pixels, inside the bar's 292 */
-    snprintf(text, sizeof(text), "game: %u.%u " UI_DOT " drawing: %u.%u " UI_DOT " showing: %u.%u ms",
-             p->cpu_ms / 10, p->cpu_ms % 10, p->gfx_ms / 10, p->gfx_ms % 10, p->out_ms / 10, p->out_ms % 10);
-    ui_text(X0, y + RH + BASE + 4, ui_fit(text, &ui_font_small, X1 - X0, fit, sizeof(fit)), &ui_font_small, UI_TEXT);
-  }
-
-  /* where the numbers went: the band's what-happened */
-  ui_footer_status("Saved to gpsp_results.txt", UI_TEXT);
-  snprintf(ui_shown, sizeof(ui_shown), "speed:%d", v->count);
   ui_present();
 }
 
@@ -682,7 +617,7 @@ int ui_tile_step(const u8 *flags, int count, int cols, int picked, int dx, int d
 
 /* One tile, its top at y: its name, then its value; picked: the plate, the words white; editing: the value
  * between chevrons; opens: an arrow after its name. Returns 1 while a text in it scrolls (picked, too long). */
-static int tile(int x, int y, int w, const char *name, const char *value, int picked, int editing, int opens,
+static int tile(int x, int y, int w, int h, const char *name, const char *value, int picked, int editing, int opens,
                 unsigned ms)
 {
   /* r19: its two lines centred in it, as an item's name is under its picture */
@@ -690,7 +625,8 @@ static int tile(int x, int y, int w, const char *name, const char *value, int pi
   char line[96];
   int nw, vw;
   if (picked)
-    ui_rect(x - G_PLATE, y, w + 2 * G_PLATE, UI_TILE_BLOCK, UI_ACCENT);
+    ui_rect(x - G_PLATE, y, w + 2 * G_PLATE, h, UI_ACCENT);
+  y += (h - UI_TILE_BLOCK) / 2;   /* (a taller tile, UI_TILE_BLOCK_FILL: its words in its middle) */
   /* (r19: no arrow after the name of a tile that opens a page or a screen: a name without a value says it) */
   (void)opens;
   snprintf(line, sizeof(line), "%s", name);
@@ -833,7 +769,7 @@ int ui_list_page_draw(const struct ui_list_page_view *v)
     for (i = 0; i < n; i++)
       if (row[i] >= first && row[i] < first + UI_TILE_ROWS)
         ui_menu_scrolls |= tile(tile_x(cols, col[i]), TOP + (row[i] - first) * UI_TILE_PITCH, tile_w(cols, span[i]),
-                                v->lines[i].name, v->lines[i].kind, i == v->picked, 0, flags[i] & UI_TILE_OPENS,
+                                UI_TILE_BLOCK, v->lines[i].name, v->lines[i].kind, i == v->picked, 0, flags[i] & UI_TILE_OPENS,
                                 v->picked_ms);
     if (rows)
     {
@@ -957,7 +893,7 @@ static void about_page(void)
     { "FOR", "TI-NSPIRE CX, CX II" },
     { "CORE", "LIBRETRO GPSP" },
     { "PORT", "ANDYMCCA" },
-    { "BUILT BY", "JADENMCDANIELS" },
+    { "BUILT BY", "JADENMCDANIELS " UI_DOT " ANDYMCCA" },
     { "THANKS", "EXOPHASE " UI_DOT " DAVID G.F." },
     { "", "CALC84MANIAC " UI_DOT " VOGTINATOR" },
     { "", "NOTAZ " UI_DOT " LIBRETRO" },
@@ -982,6 +918,7 @@ static void settings_page(const struct ui_menu_view *v)
 {
   u8 flags[UI_TILES_MAX] = { 0 }, row[UI_TILES_MAX] = { 0 }, col[UI_TILES_MAX], span[UI_TILES_MAX];
   int i, first, rows, count = v->count < UI_TILES_MAX ? v->count : UI_TILES_MAX, cols = v->cols > 1 ? v->cols : 2;
+  int pitch = UI_TILE_PITCH, block = UI_TILE_BLOCK;
 
   ui_fill(UI_BG);
   if (v->nav)
@@ -999,6 +936,12 @@ static void settings_page(const struct ui_menu_view *v)
     flags[i] = v->rows[i].tile;
   rows = ui_tiles_place(flags, count, cols, row, col, span);
   first = count && v->picked >= 0 && row[v->picked] >= UI_TILE_ROWS ? row[v->picked] - UI_TILE_ROWS + 1 : 0;
+  if (rows == UI_TILE_ROWS - 1)
+  {
+    /* three rows (Settings with no game: nine tiles) fill the four's room */
+    pitch = UI_TILE_PITCH_FILL;
+    block = UI_TILE_BLOCK_FILL;
+  }
   for (i = 0; i < count; i++)
   {
     const struct ui_row *r = &v->rows[i];
@@ -1012,7 +955,7 @@ static void settings_page(const struct ui_menu_view *v)
       value = r->value;
     else
       value = "";   /* (a screen or a page: its name alone, in the tile's middle) */
-    ui_menu_scrolls |= tile(tile_x(cols, col[i]), TOP + (row[i] - first) * UI_TILE_PITCH, tile_w(cols, span[i]),
+    ui_menu_scrolls |= tile(tile_x(cols, col[i]), TOP + (row[i] - first) * pitch, tile_w(cols, span[i]), block,
                             r->label, value, picked,
                             picked && v->editing && (r->kind == UI_ROW_PICK || r->kind == UI_ROW_SWITCH),
                             r->kind == UI_ROW_SUBMENU, v->picked_ms);

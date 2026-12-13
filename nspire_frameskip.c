@@ -41,9 +41,14 @@
 #include "nspire_clock.h"
 #include "nspire_sram.h"
 #include "nspire_os.h"
+
+/* (2026-12-12, nspire_input.c, nspire/nspire.c; weak: the pace tests link this file without them) */
+void nspire_input_wait_look(void) __attribute__((weak));
+extern void (*nspire_wait_poll)(void) __attribute__((weak));
 #include "nspire_usbport.h"
 #include "nspire_audio.h"
 #include "nspire_bt_glue.h"
+#include "nspire_usbquiet.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -598,6 +603,12 @@ void nspire_perf_log_flush(void)
     return;
   if (!perf_log_count && !nspire_audio_log_pending())
     return;
+  /* (r19-quiet) nor while the USB tree is busy (nspire_usbquiet.h): the lines stay for the next flush */
+  if (!nspire_usb_quiet_for_writes())
+  {
+    nspire_usb_quiet_held(QW_OTHER);
+    return;
+  }
   /* A new file each time: appending has garbled files on the calculator. */
   nspire_save_file(path, sizeof(path), "gpsp_perf.txt.tns");
   f = fopen(path, "w");
@@ -981,6 +992,12 @@ static int np_taken(void)
  * though the LCD takes the last picture at its next refresh's lines, often
  * a millisecond away: a sleep only when the OS's tick comes 2 ms before that
  * (none in the porches, where it's under 2 ms). */
+/* (2026-12-05) nspire_latency.c's (weak: the pacing model has none) */
+int nspire_latency_tail_owed(void) __attribute__((weak));
+u32 nspire_latency_tail_lead(void) __attribute__((weak));
+void nspire_latency_tail_window(u32 frame_at) __attribute__((weak));
+void nspire_latency_frame_start(void) __attribute__((weak));
+
 static void np_wait_taken(void)
 {
   u32 start = nspire_ticks();
@@ -993,10 +1010,17 @@ static void np_wait_taken(void)
     u32 to = nspire_lcd_ticks_to_refresh();
     if (nspire_flip_taken())
       break;   /* (the LCD's place only: np_taken's guess in the porches lost pictures in gpsp-host's LCD) */
+    /* (2026-12-05, nspire_latency.h) a USB controller's window NSPIRE_LAT_TAIL_MS before the next key read */
+    if (nspire_latency_tail_owed && nspire_latency_tail_owed() && to <= nspire_latency_tail_lead())
+      nspire_latency_tail_window(nspire_ticks() + to);
     if (nspire_os_wanted && to)
       nspire_os_sleep_before(nspire_ticks() + to);
   }
   nspire_os_idle = 0;
+  if (nspire_latency_tail_owed && nspire_latency_tail_owed())
+    nspire_latency_tail_window(nspire_ticks());
+  if (nspire_latency_frame_start)
+    nspire_latency_frame_start();
   nspire_perf_totals.idle += nspire_ticks() - start;
 }
 
@@ -1598,8 +1622,13 @@ static void osp_point(int x)
 }
 
 /* nspire_frameskip.h */
+/* (r19-lat, nspire_latency.h) a USB controller's window at the emulation's end (weak: the pacing model has none) */
+void nspire_latency_wired_window(void) __attribute__((weak));
+
 void nspire_frameskip_os_point(int x)
 {
+  if (x == NSPIRE_OSP_PRESENT && nspire_latency_wired_window)
+    nspire_latency_wired_window();
   /* (final/r19-pace) a fast forward picture waiting for the LCD: flipped at
    * the frame's points too, once the LCD has taken the last one (the sooner
    * after that, the more of the refresh it has in hand) */
@@ -1816,7 +1845,27 @@ void nspire_frameskip_begin_frame(void)
 
     if (late < 0)
     {
+      /* (2026-12-05, nspire_latency.h) a USB controller's window NSPIRE_LAT_TAIL_MS before the next key read
+       * (the next frame's emulation after this wait covers part of it) */
+      /* (2026-12-12) the controllers' windows about once a ms through the wait (nspire_input_wait_look): the
+       * USB transfers that came in are taken and the next ones go out, so the report the frame reads is the newest */
+      if (&nspire_wait_poll && nspire_input_wait_look)
+        nspire_wait_poll = nspire_input_wait_look;
+      if (nspire_latency_tail_owed && nspire_latency_tail_owed())
+      {
+        u32 lead = nspire_latency_tail_lead();
+        if (lead && late < -(s32)lead)
+          nspire_wait_until(next_frame - lead);
+        if (lead)
+          nspire_latency_tail_window(next_frame);
+      }
       nspire_wait_until(next_frame);
+      if (&nspire_wait_poll)
+        nspire_wait_poll = NULL;
+      if (nspire_latency_tail_owed && nspire_latency_tail_owed())
+        nspire_latency_tail_window(next_frame);
+      if (nspire_latency_frame_start)
+        nspire_latency_frame_start();
       nspire_perf_totals.idle += nspire_ticks() - now;
     }
     else if (late > (s32)FRAME_TICKS * 6)

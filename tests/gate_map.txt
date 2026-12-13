@@ -1,0 +1,115 @@
+# tests/gate.sh --changed: which parts of the gate a changed file can affect (tests/gate_map.py reads it).
+# A line: a path pattern (fnmatch from the top folder; * crosses folders) and the parts, or - for none.
+# The first line a file matches gives its parts (the narrow lines first, the wide ones after); a file no
+# line matches takes every part. Keep it generous: a part left out wrongly is a hole the fast mode hides
+# (the whole gate still judges a build). `python3 tests/gate_map.py tests/gate_map.txt --check` compares it
+# with what the last builds were made of (their make dependency files): run it after adding a source file.
+# The parts: host ui drive audio arm calc libs.
+
+# words only: nothing to run
+*.md                                    -
+README.txt                              -
+docs/*                                  -
+.gitignore                              -
+docker-compose.yml                      -
+scripts/*                               -
+
+# the gate itself, its map, floors and tools: every part (they decide what runs and how it is judged)
+tests/gate.sh                           host ui drive audio arm calc
+tests/gate_*                            host ui drive audio arm calc
+tests/libs.sh                           libs
+
+# the core: every build has it (the ARM dynarec's own files: the calculator's and the ARM tests' only)
+libretro-gpsp/arm/*                     arm calc
+libretro-gpsp/*                         host ui drive audio arm calc
+
+# the frontend, by what each build is made of: gpsp-host and the PC unit tests (host ui drive audio), the
+# calculator build (calc), the ARM tests (tests/arm/Makefile: CORE_FRONT, PERF_FRONT, LB_FRONT, the blend,
+# fill and deflate tests: arm)
+nspire_backup.c                         host ui drive audio arm calc
+nspire_blend.c                          host ui drive audio arm calc
+nspire_config.c                         host ui drive audio arm calc
+nspire_fastdeflate.c                    host ui drive audio arm calc
+nspire_game_list.c                      host ui drive audio arm calc
+nspire_gbz.c                            host ui drive audio arm calc
+nspire_keys.c                           host ui drive audio arm calc
+nspire_lines.c                          host ui drive audio arm calc
+nspire_osd.c                            host ui drive audio arm calc
+nspire_paths.c                          host ui drive audio arm calc
+nspire_pictures.c                       host ui drive audio arm calc
+nspire_render_time.c                    host ui drive audio arm calc
+nspire_reuse.c                          host ui drive audio arm calc
+nspire_rom_convert.c                    host ui drive audio arm calc
+nspire_selfstore.c                      host ui drive audio arm calc
+nspire_states.c                         host ui drive audio arm calc
+nspire_stubs.c                          host ui drive audio arm calc
+nspire_turn.c                           host ui drive audio arm calc
+nspire_ui.c                             host ui drive audio arm calc
+nspire_ui_screens.c                     host ui drive audio arm calc
+nspire_upscale_from_gba.c               host ui drive audio arm calc
+nspire_video_present.c                  host ui drive audio arm calc
+nspire_video_ui.c                       host ui drive audio arm calc
+nspire_zip.c                            host ui drive audio arm calc
+newlib_*.c                              arm calc
+zip.c                                   calc
+# the calculator's own (not in gpsp-host); the sound's mixer and the drive's OS layer have PC tests (host)
+nspire_audio_os.c                       host calc
+nspire_audio_mix.h                      host calc
+nspire_drive_os.c                       host calc
+nspire_link_usb.c                       calc
+nspire_link_fast.*                      calc
+nspire_fswrap.c                         calc
+nspire_stack_glue.S                     calc
+nspire_cold.mk                          arm calc
+nspire_lineio.ld                        arm calc
+Makefile                                arm calc
+# every other frontend file and header (headers: every build, the ARM tests' too)
+gui.c                                   host ui drive audio calc
+nspire_*.c                              host ui drive audio calc
+gui.h                                   host ui drive audio arm calc
+nspire_*.h                              host ui drive audio arm calc
+nspire/*                                host ui drive audio arm calc
+
+# the PC tests: one part's suites
+tests/host/run.sh                       host
+tests/host/core_tests.c                 host
+tests/host/frontend_tests.c             host
+tests/host/os_tests.c                   host
+tests/host/memmap_tests.c               host
+tests/host/file_replace_tests.c         host
+tests/host/drive_os_tests.c             host
+tests/host/pad_tests.py                 host
+tests/host/hub_tests.py                 host
+tests/host/seamless_tests.py            host
+tests/host/diag_tests.py                host
+tests/host/bt_tests.py                  host
+tests/host/serve_os_test.sh             host
+tests/host/hole_tests.py                host
+tests/host/quiet_tests.py               host
+tests/host/latency_tests.py             host
+tests/host/ui_wired.*                   ui
+tests/host/drive_tests.c                host drive ui
+tests/host/drive_*                      drive ui
+tests/host/audio_ui_tests.py            audio
+tests/host/par.py                       host ui drive
+tests/host/par_times.json               host ui drive
+# ... and what all of them are built on: gpsp-host's harness, host_tests.py's Run, the menus' walks (the PC
+# build's stand-in os.h: the ARM tests' core too)
+tests/host/include/*                    host ui drive audio arm
+tests/host/*                            host ui drive audio
+tests/audio/*                           host
+tests/padsim/*                          host
+tests/build_id_test.sh                  host
+tests/usbpad_dir_test.sh                host
+# the ARM tests and the calculator build's checks
+tests/arm/*                             arm
+tests/calc_checks.py                    calc
+tests/layout_pinned.py                  calc
+# the rest of tests/ is not in the gate (speed models, link pairs on real games, the USB link's own tests)
+tests/*                                 -
+
+# tools the parts run
+tools/gbz.py                            host drive arm
+tools/zehn_pack.py                      arm calc
+tools/build_id.sh                       host calc
+tools/*                                 calc

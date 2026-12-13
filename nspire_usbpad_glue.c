@@ -76,6 +76,10 @@ static int bt_family(int kind)
 
 void nspire_usbpad_start(void) {}
 uint32_t nspire_usbpad_keys(void) { return 0; }
+uint32_t nspire_usbpad_frame_keys(void) { return 0; }
+uint32_t nspire_usbpad_latch_keys(void) { return 0; }
+void nspire_usbpad_wait_look(void) {}
+int nspire_usbpad_peek(int slot, uint32_t *reports, uint32_t *buttons) { (void)slot; (void)reports; (void)buttons; return 0; }
 void nspire_usbpad_frame(uint32_t hotkeys) { (void)hotkeys; }
 /* (the Bluetooth pads stand in on the Controls screen) */
 const char *nspire_usbpad_name(void) { return nspire_bt_glue_pad_name(); }
@@ -90,10 +94,14 @@ void nspire_usbpad_exit_log(void) {}
 int nspire_usbpad_stop_within(unsigned ms) { (void)ms; return 0; }
 int nspire_usbpad_exit_untouched(void) { return 0; }   /* (no driver to count offers: the usual stops) */
 int nspire_usbhub_present(void) { return 0; }
+int nspire_usbhub_supply_off(void) { return 0; }
 int nspire_usbhub_busy(void) { return 0; }
 int nspire_usbhub_recovering(void) { return 0; }
 int nspire_usbhub_doubtful(void) { return 0; }
 int nspire_hub_recovering(void) { return 0; }
+int nspire_usbhub_over_budget(void) { return 0; }
+const char *nspire_usbhub_power_words(void) { return NULL; }
+unsigned nspire_usbhub_lost(void) { return 0; }
 int nspire_usbpad_os_stuck(void) { return 0; }
 int nspire_usbpad_os_dead(void) { return 0; }
 int nspire_usbpad_other_device(void) { return 0; }
@@ -110,11 +118,13 @@ int nspire_usbpad_other_device(void) { return 0; }
 #include "nspire_exit.h"
 /* (r19-usb) the exit's trail (nspire_exit.c; weak: padsim's build has none) */
 void nspire_exit_trail(const char *what) __attribute__((weak));
+const char *nspire_exit_trail_last_run(void) __attribute__((weak));
 #include "nspire_usbport.h"
 #include "nspire_arbiter.h"
 #include "nspire_paths.h"
 #include "nspire_padlog.h"
 #include "nspire_padstatus.h"
+#include "nspire_usbquiet.h"
 #include "nspire_ui.h"
 #include "nspire_audio.h"
 #include "nspire_frameskip.h"
@@ -170,6 +180,13 @@ static int awake_asked;   /* usbpad_os_awake(1) was called (the adapter was seen
 static int awake_bits;    /* ...and what it returned: 7 the OS's USB is kept awake, -1 not the known OS */
 static int phy_cycle_due; /* a device waits on the transceiver we woke, or is held suspended: the come-up's restart */
 static int asleep_noted;  /* the bus suspended under what is plugged in: said once a plug */
+/* (r19-usb) a port suspended under a device the OS enabled (watch_phy): since
+ * when, the resumes this plug, the resumes in all */
+#define SUSP_RESUME_AFTER_MS 300   /* the OS asks a device its descriptor within a few ms of its reset */
+#define SUSP_RESUMES_MAX     3
+static u32 susp_since, susp_resumes_all;
+static int susp_on, susp_resumes;
+static u32 phy_cycle_at;
 static u32 phy_wakes;
 static int os_dead;       /* ...and nothing has been offered since (the adapter out doesn't clear this: quit's restart) */
 static long matches_mark; /* SEAM-8: the OS's match offers (usbpad_diag) at the start or when the device last left */
@@ -446,6 +463,8 @@ void nspire_usbpad_menu_flush(void)
    * the other side's wait). */
   if (!log_pending || menu_flushes >= MENU_FLUSHES || nspire_link_state() != LINK_OFF)
     return;
+  if (!nspire_usb_quiet_for_writes())
+    return;   /* (r19-quiet: the lines stay pending, this pass not counted) */
   now = nspire_ticks();
   if (menu_flushes && now - menu_flushed_at < MENU_FLUSH_MS * (NSPIRE_TICK_HZ / 1000))
     return;
@@ -617,6 +636,20 @@ int nspire_usbpad_exit_untouched(void)
   return exit_logged && exit_untouched;
 }
 
+/* (r19-usb-quit) Something was on the USB port in this run: either end of
+ * a cable or an adapter at one of the pad log's samples, a device the OS
+ * offered (every one is offered to the pad driver), one of gpSP's other
+ * drivers' devices in use now (a drive, the sound adapter, the Bluetooth
+ * dongle), or the link. The exit writes its diagnostics (the pad log, the
+ * whole trail, the link log's last lines, the state times) only then, or
+ * when something failed or a step was slow: a quiet run's say nothing new
+ * and cost ~1.5 s of a CX's quit. Not started: not known (all written). */
+int nspire_usbpad_port_used(void)
+{
+  return !started || nspire_padlog_port_seen() || offer_count() || nspire_usbms_active() || nspire_usbaudio_active() ||
+         nspire_bt_usb_active() || nspire_link_state() != LINK_OFF;
+}
+
 void nspire_usbpad_exit_log(void)
 {
   int plugged, gated;
@@ -672,7 +705,16 @@ void nspire_usbpad_exit_log(void)
 #endif
   milestone_counters();
   nspire_padlog_exit_mark(PL_EXIT_LOGGED, (uint32_t)exit_pads);
-  nspire_padlog_exit();   /* PAD3: before the shutdown empties the slots; R11w: the milestones and the driver's block */
+  /* (r19-usb-quit) written only when something was on the port in this run,
+   * or the last run's exit left a trail (the header says where it stopped):
+   * a quiet run's log says nothing new (the drive driver's start entry,
+   * which marks it worth writing, is in every calculator's run) and its
+   * write with the rotation to _prev is ~0.46 s of a CX's quit (492b4be:
+   * "pad log written 489") */
+  if (nspire_usbpad_port_used() || (nspire_exit_trail_last_run && nspire_exit_trail_last_run()[0]))
+    nspire_padlog_exit();   /* PAD3: before the shutdown empties the slots; R11w: the milestones and the driver's block */
+  /* (no line about it: a quiet run's first link log line would start the
+   * log, its rotation and its write at the exit) */
 }
 
 int nspire_usbpad_stop_within(unsigned ms)
@@ -813,6 +855,12 @@ void nspire_usbpad_start(void)
   usbpad_os_get_config(&os);
   os.want_live = (uint8_t)os_time;
   os.replug_hint = 0;   /* S4: the arbiter's power cycle is the first resort, not a toast to the user */
+#ifdef USBPAD_OS_HAS_IN_FIRST
+  /* An XInput pad's IN pipe is required. Open it before the optional OUT
+   * pipe. The 8BitDo's OUT timed out on the CX, and on the CX II its IN
+   * timed out after opening OUT while a USB audio adapter was streaming. */
+  os.in_first = 1;
+#endif
   usbpad_os_set_config(&os);
   usbpad_set_hooks(sleep_tick, usb_port);
 #ifdef USBPAD_API_LEVEL
@@ -895,6 +943,21 @@ static void note_input(void)
       plog("silent: slot %u, %04x:%04x attached %u ms ago and has sent no report", p, (unsigned)s->vid,
            (unsigned)s->pid, PAD_SILENT_MS);
       nspire_padlog_milestone(PL_MS_INPUT, 2, 0, 0, (u32)s->vid << 16 | s->pid, p, PAD_SILENT_MS);
+#if defined(USBPAD_API_LEVEL) && defined(USBPAD_OS_HAS_OPEN_RETRY)
+      {
+        const struct usbpad_os_info *f = usbpad_os_info();
+        u32 w5 = (f->open_timeouts > 0xFFFF ? 0xFFFFu : f->open_timeouts) << 16 |
+                 (f->open_retried_ok > 0xFFFF ? 0xFFFFu : f->open_retried_ok);
+        uint32_t w[6];
+        w[0] = f->in_ok;
+        w[1] = f->in_errors;
+        w[2] = f->out_sent;
+        w[3] = f->out_done;
+        w[4] = f->out_errors;
+        w[5] = w5;
+        nspire_padlog_milestone6(PL_SILENT_COUNTS, 0, 0, 0, w);
+      }
+#endif
     }
     if (s->reports && !(reports_logged & (1u << p)))
     {
@@ -1216,6 +1279,58 @@ static void log_event(const struct usbpad_event *ev)
            ev->type != USBPAD_EV_CONNECTED && ev->type != USBPAD_EV_DISCONNECTED ? 2 : 1);
 }
 
+/* (2026-12-04, later) A wired controller on a hub gone within QUICK_DROP_MS of its attach: what a controller
+ * that charges from the port does to a hub with no power of its own (a DualSense and a Switch Pro on a dock,
+ * the brightness going up and down with them; Nov 18: the Switch Pro on this dock, an I/O
+ * error 0.9 s after its attach, gone 2 s after it). Said in the pad log each time, counted, and the pad log is
+ * asked for (a run that stops there has it): the next log tells a pull by hand (once) from a controller the port
+ * can't feed (again and again). No toast: nothing is refused. */
+#define QUICK_DROP_MS 4000
+static struct { u32 at; uint16_t vid, pid; int on; } quick[USBPAD_PLAYERS];
+static unsigned quick_drops;
+/* (2026-12-11) ...and said: until then the page said only "no controller on the hub" after each one. The Controller page's sentence while no controller is in (until one attaches or the
+ * hub leaves). No toast: a pull by hand within 4 s looks the same (the hub tests' moves). */
+static int quick_show;
+
+static const char *quick_words(void)
+{
+  return quick_show && nspire_usbhub_present() && !usbpad_count() ? PADSTATUS_PAD_LOSTPOWER : NULL;
+}
+
+static void quick_drop_watch(const struct usbpad_event *ev)
+{
+  u32 now = nspire_ticks();
+
+  if (ev->player < 0 || ev->player >= USBPAD_PLAYERS)
+    return;
+  if (ev->type == USBPAD_EV_CONNECTED)
+  {
+    quick_show = 0;
+    quick[ev->player].at = now;
+    quick[ev->player].vid = ev->vid;
+    quick[ev->player].pid = ev->pid;
+    quick[ev->player].on = 1;
+    return;
+  }
+  if (ev->type != USBPAD_EV_DISCONNECTED || !quick[ev->player].on)
+    return;
+  quick[ev->player].on = 0;
+  if (!nspire_usbhub_present())
+    return;
+  {
+    /* (the slot's controller as its attach named it: a detach's own ids may be empty) */
+    u32 ms = (u32)((u64)(now - quick[ev->player].at) * 1000u / NSPIRE_TICK_HZ);
+    uint32_t ids = (uint32_t)quick[ev->player].vid << 16 | quick[ev->player].pid;
+    if (ms >= QUICK_DROP_MS)
+      return;
+    quick_drops++;
+    nspire_padlog_add(PL_HUB, PL_HUB_QUICK, 0, 0, ids, ms, quick_drops);
+    nspire_padlog_milestone(PL_HUB, PL_HUB_QUICK, 0, 0, ids, ms, quick_drops);
+    nspire_padlog_request("a controller on the hub left right after its attach");
+    quick_show = 1;
+  }
+}
+
 /* The driver's new events into the queue: when it's full, a stale one
  * goes first, else the oldest (as the driver's own queue does). */
 static void take_events(void)
@@ -1225,6 +1340,7 @@ static void take_events(void)
 
   while (usbpad_next_event(&ev))
   {
+    quick_drop_watch(&ev);
     if (queued == QUEUE)
     {
       for (i = 0; i < queued && !stale(i); i++)
@@ -1282,6 +1398,95 @@ static void log_first_report(const struct usbpad_os_info *f)
   }
 }
 
+/* (r19-usb) A receiver's idle identity (nspire-usbpad usbpad_idle_lookup:
+ * the 8BitDo receiver's 2dc8:6013 while its controller is off). The driver
+ * never claims it; here it is said once a plug (the pad log, the verdict
+ * PV_RECEIVER_IDLE with the table's words), and kept until its controller
+ * comes (a pad attaches: said with the time), it leaves its hub port, or the
+ * calculator's port no longer has a device on it (a receiver switched on
+ * leaves the bus too: then its controller's identity comes as a new device,
+ * which the come-up and the hub's offers take as any plug). */
+#define RX_RELINK_MS 10000   /* a receiver gone from the bus this long without a pad coming: gone for good */
+static int rx_on, rx_gone;
+static u16 rx_vid, rx_pid;
+static u8 rx_port;
+static u32 rx_at, rx_gone_at;
+
+const char *nspire_usbpad_receiver_words(int plain)
+{
+#ifdef USBPAD_OS_HAS_IDLE
+  static char text[200];
+  const char *name = NULL, *wait = NULL;
+
+  if (!usbpad_os_idle_info(rx_vid, rx_pid, &name, &wait))
+    return NULL;
+  if (plain == 2)
+    snprintf(text, sizeof(text), "%s: %s", name, wait);
+  else if (plain)
+    snprintf(text, sizeof(text), "%s in: %s. It then appears by itself.", name, wait);
+  else
+    snprintf(text, sizeof(text), "%s (%04x:%04x) in, its controller not linked: %s. It comes back as the controller "
+             "by itself.", name, (unsigned)rx_vid, (unsigned)rx_pid, wait);
+  text[0] = (char)(text[0] >= 'a' && text[0] <= 'z' ? text[0] - 32 : text[0]);
+  return text;
+#else
+  (void)plain;
+  return NULL;
+#endif
+}
+
+static void rx_seen(const struct usbpad_os_match *m)
+{
+  int same = rx_on && rx_vid == m->vid && rx_pid == m->pid;
+
+  rx_vid = m->vid;
+  rx_pid = m->pid;
+#ifdef USBPAD_OS_HAS_HUB
+  rx_port = nspire_usbhub_present() ? m->port : 0;   /* (the calculator's own port reads 1 too) */
+#else
+  rx_port = 0;
+#endif
+  rx_gone = 0;
+  if (same)
+    return;
+  rx_on = 1;
+  rx_at = nspire_ticks();
+  plog("receiver: %04x:%04x, no controller linked: never claimed; it comes back as the controller once that is on",
+       (unsigned)m->vid, (unsigned)m->pid);
+  nspire_padlog_add(PL_RECEIVER, 1, 0, 0, (u32)m->vid << 16 | m->pid, rx_port, 0);
+  nspire_padlog_milestone(PL_RECEIVER, 1, 0, 0, (u32)m->vid << 16 | m->pid, rx_port, 0);
+}
+
+/* Each status poll: the receiver's controller came, or the receiver left. */
+static void rx_watch(const struct pad_status *s)
+{
+  int p;
+
+  if (!rx_on)
+    return;
+  for (p = 0; p < USBPAD_PLAYERS; p++)
+    if (usbpad_state(p)->connected)
+    {
+      u32 ms = (u32)((u64)(nspire_ticks() - rx_at) * 1000 / NSPIRE_TICK_HZ);
+      u32 id = (u32)usbpad_state(p)->vid << 16 | usbpad_state(p)->pid;
+      rx_on = 0;
+      plog("receiver: its controller came as %04lx:%04lx after %lu ms", (unsigned long)(id >> 16),
+           (unsigned long)(id & 0xFFFF), (unsigned long)ms);
+      nspire_padlog_add(PL_RECEIVER, 2, 0, 0, id, ms, 0);
+      nspire_padlog_milestone(PL_RECEIVER, 2, 0, 0, id, ms, 0);
+      return;
+    }
+  /* the calculator's port with nothing on it: the receiver left (switched
+   * on: its controller's identity comes within a second; or pulled) */
+  if (!rx_port && !rx_gone && (s->role != PS_ROLE_HOST || (!s->connected && !s->lines)))
+  {
+    rx_gone = 1;
+    rx_gone_at = nspire_ticks();
+  }
+  if (rx_gone && (u64)(nspire_ticks() - rx_gone_at) * 1000 >= (u64)RX_RELINK_MS * NSPIRE_TICK_HZ)
+    rx_on = rx_gone = 0;
+}
+
 /* PAD3: each new entry of the driver's match ring into the pad log (the
  * OS's offer and the driver's answer; the ring keeps the last 8). */
 static u32 offers_logged;
@@ -1308,6 +1513,10 @@ static void log_offers(const struct usbpad_os_info *f)
                       port | (u32)m->cls << 16 | (u32)m->sub << 8 | m->proto, offers_logged + 1);
     nspire_padlog_milestone(PL_OFFER, (u8)m->score, m->iface, m->flags, (u32)m->vid << 16 | m->pid,
                             port | (u32)m->cls << 16 | (u32)m->sub << 8 | m->proto, offers_logged + 1);
+ #ifdef USBPAD_OS_HAS_IDLE
+    if (m->score == USBPAD_OS_NO_IDLE)
+      rx_seen(m);
+#endif
   }
 }
 
@@ -1338,6 +1547,28 @@ static void watch_stages(void)
 {
   const struct usbpad_os_info *f = usbpad_os_info();
   static u32 seen_out_errors, seen_out_done;
+  static int step_seen = -1, steps_logged;
+  static u32 step_t0, step_s0;
+
+  /* (r19-usb) the attach's steps as they pass (one OS call can hold it for
+   * seconds: the CX's OUT pipe open, 5 s): each change once, 8 an attach */
+  if ((int)f->attach_step != step_seen)
+  {
+    if (step_seen < 0 || f->attach_step <= USBPAD_OS_A_CLAIM || (int)f->attach_step < step_seen)
+    {
+      step_t0 = nspire_ticks();
+      step_s0 = nspire_os_sleeps();
+      steps_logged = 0;
+    }
+    step_seen = (int)f->attach_step;
+    if (f->attach_step != USBPAD_OS_A_NONE && steps_logged < 8 && f->ifc_vid)
+    {
+      steps_logged++;
+      nspire_padlog_milestone(PL_ATTACH_STEP, f->attach_step, 0, 0, (u32)f->ifc_vid << 16 | f->ifc_pid,
+                              (u32)((u64)(nspire_ticks() - step_t0) * 1000 / NSPIRE_TICK_HZ),
+                              nspire_os_sleeps() - step_s0);
+    }
+  }
 
 #ifdef USBPAD_OS_HAS_NOT_PAD
   if (f->not_pads != not_pads_seen)
@@ -1474,7 +1705,7 @@ static int not_controller_settled(void)
     if (taken_since || not_pad_now || !iface_offered || (long)f->matches == matches_mark || !f->match_n)
       return 0;
     m = &f->match[(f->match_n - 1) % USBPAD_OS_MATCH_RING];
-    return m->score == 0 && (u32)((u64)(nspire_ticks() - offered_at) * 1000 / NSPIRE_TICK_HZ) >= NOT_PAD_SETTLE_MS;
+    return (m->score == 0 || rx_on) && (u32)((u64)(nspire_ticks() - offered_at) * 1000 / NSPIRE_TICK_HZ) >= NOT_PAD_SETTLE_MS;
   }
 #else
   return 0;
@@ -1490,8 +1721,9 @@ static void watch_not_controller(void)
   not_pad_done = 1;
   attach_left = 0;
   plog("try ended: the device is not a controller (%s): nothing failed, no more OS time for it",
-       not_pad_now ? "the driver keeps it quietly" : "the driver said 0 to each of its offers");
-  nspire_padlog_try_end(PL_TRY_NOT_PAD);
+       rx_on ? "a receiver waiting for its controller" : not_pad_now ? "the driver keeps it quietly" :
+       "the driver said 0 to each of its offers");
+  nspire_padlog_try_end(rx_on ? PL_TRY_RECEIVER : PL_TRY_NOT_PAD);
 }
 
 /* The wording by what the OS did (RDY-6): matches 0 = it offered nothing at
@@ -1708,8 +1940,10 @@ void nspire_usbpad_status(struct pad_driver_view *d)
     if (usbpad_state(p)->connected && !usbpad_state(p)->reports && (pads_on & (1u << p)) &&
         (u64)(nspire_ticks() - pad_on_at[p]) * 1000 >= (u64)PAD_SILENT_MS * NSPIRE_TICK_HZ)
       d->silent = 1;
+  d->receiver = (uint8_t)(rx_on && !rx_gone);
   d->hub = (uint8_t)nspire_usbhub_present();
   d->hub_busy = (uint8_t)nspire_usbhub_busy();
+  d->hub_supply_off = (uint8_t)nspire_usbhub_supply_off();
   d->os_stuck = (uint8_t)os_stuck;
   cu_view(d);
 }
@@ -1848,7 +2082,7 @@ static void watch_phy(const struct pad_status *s)
   {
     wires = nspire_padlog_wires_counter();
     if (!nspire_arb_cycling())
-      asleep_noted = 0;   /* another plug */
+      asleep_noted = susp_resumes = 0;   /* another plug */
   }
   mine = usbpad_count() || nspire_usbms_active() || nspire_usbaudio_active() || nspire_usbaudio_owns_usb() ||
          nspire_bt_usb_active() ||
@@ -1858,13 +2092,51 @@ static void watch_phy(const struct pad_status *s)
     if (!asleep_noted && !mine && !nspire_usbhub_present())
     {
       asleep_noted = 1;
-      phy_cycle_due = 1;
       nspire_padlog_add(PL_HC, 7, 0, 0, 0, s->raw[2], s->raw[4]);
       plog("the OS holds what is plugged in suspended (USBCMD %08lx PORTSC %08lx): the port's power restart starts it "
            "over with gpSP's drivers", (unsigned long)s->raw[2], (unsigned long)s->raw[4]);
+      /* (r19-usb) not resumed here: resumed with the controller stopped the
+       * port reads connected and enabled, a state no restart is made in
+       * (restart_fits: the OS's own time is that one's cure); the restart
+       * leaves the port's suspend bit set, and the resume below (the OS's
+       * reset of the device done, its controller running) clears it */
+      phy_cycle_due = 1;
+      phy_cycle_at = nspire_ticks();
     }
     return;
   }
+  /* (r19-usb) connected, enabled by the OS, the port still suspended, the
+   * controller running, nothing of gpSP's on it: the suspend bit left from
+   * before (the OS's own suspends are refused while its code is kept awake),
+   * under which nothing the OS asks gets through. Resumed SUSP_RESUME_AFTER_MS
+   * after it was seen, SUSP_RESUMES_MAX times a plug at most. */
+  if (s->connected && s->enabled && s->suspended && s->running && !s->resetting && !mine &&
+      !nspire_usbhub_present() && awake_bits == 7)
+  {
+    if (!susp_on)
+    {
+      susp_on = 1;
+      susp_since = nspire_ticks();
+    }
+    if (susp_resumes < SUSP_RESUMES_MAX &&
+        (u64)(nspire_ticks() - susp_since) * 1000 >= (u64)SUSP_RESUME_AFTER_MS * NSPIRE_TICK_HZ)
+    {
+      int r = nspire_usb_port_resume();
+
+      if (r >= 0)
+      {
+        susp_resumes++;
+        susp_resumes_all += r > 0;
+        susp_since = nspire_ticks();
+        nspire_padlog_add(PL_HC, 10, 1, r > 0 ? 1 : 2, susp_resumes_all, s->raw[2], s->raw[4]);
+        nspire_padlog_milestone(PL_HC, 10, 1, r > 0 ? 1 : 2, susp_resumes_all, s->raw[2], s->raw[4]);
+        plog("the port was suspended under the device the OS enabled (PORTSC %08lx): %s", (unsigned long)s->raw[4],
+             r > 0 ? "resumed" : "resume asked, the suspend bit stayed");
+      }
+    }
+    return;
+  }
+  susp_on = 0;
   if (nspire_usb_phy_asleep() <= 0 || !nspire_usb_phy_wake())
     return;
   phy_wakes++;
@@ -1877,6 +2149,7 @@ static void watch_phy(const struct pad_status *s)
   {
     nspire_arb_phy_woken();
     phy_cycle_due = 1;
+    phy_cycle_at = nspire_ticks();
   }
 }
 
@@ -2027,6 +2300,7 @@ static void status_poll(void)
   v = nspire_padstatus_verdict(&s);
   nspire_padstatus_note(&s, v);
   powered_up = watch_power(&s, v);
+  rx_watch(&s);
   if (v != verdict_was)
   {
     /* R2: the OS's idle off-and-on (nothing <-> unreadable, a CX II
@@ -2586,6 +2860,8 @@ static int menu_notice(int on)
 #define HUB_STILLDEAD_TEXT    "USB hub still dead: unplug it and plug it back in"
 #define OTGCSR_DEV_B_BIT      (1u << 21)
 #define OTGCSR_A_VBUS_BIT     (1u << 19)
+#define OTGCSR_A_BUS_DROP_BIT (1u << 5)
+#define OTGCSR_A_BUS_REQ_BIT  (1u << 4)
 
 int nspire_usbaudio_stalled(void) __attribute__((weak));
 uint32_t nspire_usbaudio_completions(void) __attribute__((weak));
@@ -2597,8 +2873,10 @@ int nspire_usbaudio_active(void) __attribute__((weak));
 int nspire_audio_serves_os(void) __attribute__((weak));
 unsigned nspire_drive_os_callbacks(void) __attribute__((weak));
 int nspire_usbms_active(void) __attribute__((weak));
+int nspire_bt_glue_hub_held(void) __attribute__((weak));
+void nspire_bt_glue_hub_news(void) __attribute__((weak));
 
-static int hub_in, hub_active, hub_msg, hub_stop;
+static int hub_in, hub_active, hub_msg, hub_stop, hub_supply_off;
 static int hub_news;      /* a port of the hub changed HUB_NEWS_MS ago at the most (the OS's flag) */
 static u32 hub_news_at, hub_news_n, hub_news_since;
 static int hub_news_set, hub_news_stuck;
@@ -2627,6 +2905,11 @@ int nspire_usbhub_present(void)
   return started && hub_in;
 }
 
+int nspire_usbhub_supply_off(void)
+{
+  return started && hub_supply_off;
+}
+
 /* The OS is at work on a device behind the hub (or was HUB_SETTLE_MS ago). */
 int nspire_usbhub_busy(void)
 {
@@ -2650,6 +2933,8 @@ static void hub_recover_cancel(int why);
 static void hub_begin(const struct usbpad_os_info *f, int offered)
 {
   hub_in = 1;
+  if (nspire_bt_glue_hub_news)
+    nspire_bt_glue_hub_news();   /* (Bluetooth, idle without its dongle, looks at the hub from here on) */
   hub_wires = nspire_padlog_wires_gone();
   hub_offers = f->matches;
   hub_attaches = f->attaches;
@@ -2657,6 +2942,9 @@ static void hub_begin(const struct usbpad_os_info *f, int offered)
   hub_active_at = nspire_ticks();
   hub_active = 1;   /* what is plugged into it already comes next */
   hub_msg = hub_stop = 0;
+  hub_supply_off = 0;
+  hub_table_read = hub_wait_mask = hub_gave_mask = hub_overcur_said = 0;
+  hub_news = hub_news_set = hub_news_stuck = hub_forced = 0;
   hub_coming = 1;
   hub_episode_ms = 0;
   /* (Hub 5) a hub of its own: a recovery due for the one before ends here
@@ -2712,6 +3000,12 @@ static void hub_watch(void)
           w1 |= (u32)b << (8 * (i - 4));
         if (b & USBPAD_OS_HUBP_OVERCUR)
           overcur = 1;
+        /* (r19-usb) the idle receiver's port no longer connected: it left (switched on, or pulled) */
+        if (rx_on && !rx_gone && rx_port == i + 1 && !(b & USBPAD_OS_HUBP_CONNECTED))
+        {
+          rx_gone = 1;
+          rx_gone_at = now;
+        }
         /* (r19-usb) Only a port the hub said is CONNECTED, with no device
          * made of it yet, waits on the OS. The change bits ("!") are the
          * hub's last answer as TI's explore keeps it (usbshim_hub.h: hub + 48
@@ -2786,9 +3080,12 @@ static void hub_watch(void)
       }
     }
   }
-  /* the OS asked to look at the hub's ports again */
-  if (!hub_active && !hub_news && !hub_forced && !bursting && !os_stuck && nspire_link_state() == LINK_OFF &&
-      !link_cable_fast_up() && hub_ms(hub_force_at) >= HUB_WATCH_MS)
+  /* A connected port with no device keeps hub_news set from the cached table.
+   * If TI has no explore queued, keep asking it to check the other ports. A
+   * hub that misses a change interrupt will only discover the next pad this way. */
+  if (!hub_active && !hub_forced && !bursting && !os_stuck && nspire_link_state() == LINK_OFF &&
+      !link_cable_fast_up() && hub_ms(hub_force_at) >= HUB_WATCH_MS &&
+      (!hub_news || (hub_wait_mask && usbpad_os_explore_pending() == 0)))
   {
     hub_force_at = now;
     if (usbpad_os_hub_explore() == 0)
@@ -2800,6 +3097,260 @@ static void hub_watch(void)
     }
   }
 }
+#endif
+
+/* (r19-usb) The power on the hub (nspire-usbpad usbpad_os_hub_power: what TI's
+ * OS keeps of it, read with no request sent). By the USB 2.0 rules (7.2.1,
+ * 11.13) a hub with no power of its own gives each device one unit load,
+ * 100 mA, and draws at most 500 mA from the port it is on. What the
+ * calculator's port itself can give is not known (no log reads a supply), so
+ * the rules' figures are the limit: more declared than they allow ("over") is
+ * a device declaring more than 100 mA, or the hub's own and its devices'
+ * declared sum above 500 mA, on a hub the OS reads as having no power of its
+ * own (a self-powered one: nothing). TI's OS (CX II 6.4.0.74) refuses a
+ * configuration above a port's 100 mA on such a hub, but the device stays on
+ * the port unconfigured (what it draws then is its own matter: a pad charging
+ * from the port may draw anyway), and gives a hub it reads as self-powered
+ * 500 mA a port, adding nothing up. While over: the Controller
+ * page says so (nspire_usbhub_power_words), one toast each time it begins
+ * (a plug), the pad log has the sum and each device's figure (once), and
+ * Bluetooth's radio only listens (nspire_usbhub_over_budget). A warning only:
+ * no device is refused or switched off (the hub's per-port power switching is
+ * only logged). The OS's figures are read every HUB_BUDGET_MS while a hub is
+ * in; on an OS whose record is not known, nothing is said (the log: once). */
+#if defined(USBPAD_OS_HAS_HUB_POWER)
+#define HUB_BUDGET 1
+#define HUB_BUDGET_MS      500
+#define HUB_BUDGET_PORT_MA 100
+#define HUB_BUDGET_ALL_MA  500
+#define HUB_BUDGET_WAIT_MS 3000   /* a hub unreadable this long after it came: said so (once) */
+#define HUB_WAITING_MS     3000   /* a device made on a hub port and not offered this long: logged (once) */
+static int hb_over, hb_toast, hb_said, hb_refused, hb_dropped;
+static u32 hb_at, hb_gen = (u32)-1, hb_sum, hb_since;
+/* (r19-usb) the hubs that left the port by themselves this run (vid << 16 | pid): no power of their own,
+ * whatever they say; and how many times one did (nspire_usbhub_lost: Bluetooth's "lost power" counts these) */
+#define HUB_LOST_IDS 4
+static u32 hb_lost_id[HUB_LOST_IDS];
+static unsigned hb_lost_n;
+/* (r19-usb) each port's device the drivers were not offered yet: when it was made, the latest look at it,
+ * whether it was logged */
+static struct
+{
+  u8 on, said;
+  u32 since;
+  struct usbpad_os_hubpow_port last;
+} hb_wait[USBPAD_OS_HUBPOW_PORTS];
+
+static int hub_lost_id(u32 id)
+{
+  unsigned i;
+
+  for (i = 0; i < HUB_LOST_IDS && i < hb_lost_n; i++)
+    if (hb_lost_id[i] == id)
+      return 1;
+  return 0;
+}
+
+/* The hub left the port by itself (hub_poll: not the adapter out, not a restart of ours). */
+static void hub_left_alone(const struct usbpad_os_info *f)
+{
+  u32 id = (u32)f->hub_vid << 16 | f->hub_pid;
+
+  if (!hub_lost_id(id))
+    hb_lost_id[hb_lost_n % HUB_LOST_IDS] = id;
+  hb_lost_n++;
+  if (nspire_bt_glue_hub_news)
+    nspire_bt_glue_hub_news();   /* (its count of the drops: each one seen as it happens) */
+  nspire_padlog_add(PL_HUB, PL_HUB_BUDGET, PL_HUBW_LOST, 0, id, hb_lost_n, 0);
+  nspire_padlog_milestone(PL_HUB, PL_HUB_BUDGET, PL_HUBW_LOST, 0, id, hb_lost_n, 0);
+}
+
+unsigned nspire_usbhub_lost(void)
+{
+  return hb_lost_n;
+}
+
+static void hub_port_line(int b, unsigned port, const struct usbpad_os_hubpow_port *p, u32 ms)
+{
+  uint32_t w[6];
+
+  w[0] = p->dd_read == 18 ? (u32)p->vid << 16 | p->pid : 0;
+  w[1] = p->address | (u32)p->dd_read << 8 | (u32)p->cfg_read << 16;
+  w[2] = p->status | (u32)(p->cfg_read == 2 ? p->ma : 0) << 16;
+  w[3] = p->budget_ma | (ms < 0xFFFFu ? ms : 0xFFFFu) << 16;
+  w[4] = w[5] = 0;
+  nspire_padlog_add6(PL_HUB, PL_HUB_BUDGET, b, (int)port, w);
+  nspire_padlog_milestone6(PL_HUB, PL_HUB_BUDGET, b, (int)port, w);
+}
+
+/* (r19-usb) A device the OS made on a hub port and has not offered to the drivers: logged once after
+ * HUB_WAITING_MS with where the OS has got with it; one it then frees without an offer (its set-up failed:
+ * the OS disables the port, 10a046cc-10a046f8) logged with the last look, and said on the Controller page
+ * while that port stays connected. */
+static void hub_waiting_watch(const struct usbpad_os_hubpow *h)
+{
+  unsigned i;
+
+  for (i = 0; i < USBPAD_OS_HUBPOW_PORTS; i++)
+  {
+    const struct usbpad_os_hubpow_port *p = &h->port[i];
+
+    if (p->state == USBPAD_OS_PW_COMING)
+    {
+      if (!hb_wait[i].on)
+      {
+        hb_wait[i].on = 1;
+        hb_wait[i].said = 0;
+        hb_wait[i].since = nspire_ticks();
+      }
+      hb_wait[i].last = *p;
+      if (!hb_wait[i].said && hub_ms(hb_wait[i].since) >= HUB_WAITING_MS)
+      {
+        hb_wait[i].said = 1;
+        hub_port_line(PL_HUBW_WAITING, i + 1, p, hub_ms(hb_wait[i].since));
+      }
+      continue;
+    }
+    if (hb_wait[i].on && p->state == USBPAD_OS_PW_EMPTY)
+    {
+      /* made and freed with no offer: the drivers never saw it */
+      hub_port_line(PL_HUBW_DROPPED, i + 1, &hb_wait[i].last, hub_ms(hb_wait[i].since));
+      plog("hub: port %u: the OS dropped the device it was setting up (address %u, device descriptor %u bytes, "
+           "configuration %s) without offering it to any driver", i + 1, (unsigned)hb_wait[i].last.address,
+           (unsigned)hb_wait[i].last.dd_read, hb_wait[i].last.cfg_read == 2 ? "read" : hb_wait[i].last.cfg_read ?
+           "being read" : "not read");
+      hb_dropped |= 1 << i;
+      nspire_padlog_request("a device on the hub dropped before any offer");
+    }
+    hb_wait[i].on = 0;
+    if (p->state != USBPAD_OS_PW_EMPTY || !(p->status & 1))
+      hb_dropped &= ~(1 << i);   /* (another device, or nothing on the port any more) */
+  }
+}
+
+/* The rules (above): 1 a device above a port's share, 2 the sum above the whole hub's; *sum the hub's own
+ * and the devices' declared mA, *n the devices counted. 0 on a hub the OS reads as self-powered. */
+static unsigned hub_budget_judge(const struct usbpad_os_hubpow *h, unsigned *sum, unsigned *n)
+{
+  unsigned why = 0, s = h->cfg_known ? h->cfg_ma : 0, k = 0, i;
+
+  hb_refused = 0;
+  for (i = 0; i < USBPAD_OS_HUBPOW_PORTS; i++)
+    if (h->port[i].state == USBPAD_OS_PW_KNOWN)
+    {
+      s += h->port[i].ma;
+      k++;
+      if (h->port[i].ma > HUB_BUDGET_PORT_MA)
+        why |= 1;
+      if (h->port[i].ma > h->port[i].budget_ma)
+        hb_refused = 1;   /* (the OS refuses its configuration: more than the port gives) */
+    }
+  if (s > HUB_BUDGET_ALL_MA)
+    why |= 2;
+  *sum = s;
+  *n = k;
+  /* (2026-12-02) self-powered by its word, as the OS reads it. Until then a hub that had left the port by itself
+   * counted as having no power of its own, but pulling the hub's cable out of the adapter looks the
+   * same (the adapter still in): on Dec 2 three moves of the dock did, and its "over" put Bluetooth's radio
+   * to listening with the dongle on the dock */
+  return h->self_powered ? 0 : why;
+}
+
+static void hub_budget_clear(int why)
+{
+  if (!hb_over)
+    return;
+  hb_over = hb_toast = 0;
+  plog("hub power: within what the hub can pass on again (%s, %u mA declared now): Bluetooth's radio as before",
+       why == 1 ? "a device left" : why == 2 ? "the hub self-powered" : "the hub left", (unsigned)hb_sum);
+  nspire_padlog_add(PL_HUB, PL_HUB_BUDGET, PL_HUBW_CLEAR, why, hb_sum, 0, 0);
+  nspire_padlog_milestone(PL_HUB, PL_HUB_BUDGET, PL_HUBW_CLEAR, why, hb_sum, 0, 0);
+}
+
+static void hub_budget_watch(void)
+{
+  struct usbpad_os_hubpow h;
+  unsigned why, sum, n, i;
+  int r;
+
+  if (hb_gen == hub_gen && hub_ms(hb_at) < HUB_BUDGET_MS)
+    return;
+  if (hb_gen != hub_gen)
+  {
+    hb_gen = hub_gen;   /* (a hub of its own: its line once) */
+    hb_said = 0;
+    hb_since = nspire_ticks();
+  }
+  hb_at = nspire_ticks();
+  r = usbpad_os_hub_power(&h);
+  if (r != 1)
+  {
+    if (!hb_said && r < 0 && hub_ms(hb_since) >= HUB_BUDGET_WAIT_MS)
+    {
+      hb_said = 1;
+      nspire_padlog_add(PL_HUB, PL_HUB_BUDGET, PL_HUBW_UNKNOWN, 0, 0, 0, 0);
+    }
+    return;   /* (a state set stays until a reading says otherwise or the hub leaves) */
+  }
+  if (!hb_said)
+  {
+    uint32_t w[6];
+
+    hb_said = 1;
+    w[0] = (uint32_t)h.vid << 16 | h.pid;
+    w[1] = (uint32_t)h.cfg_known << 31 | (uint32_t)h.cfg_attr << 16 | h.cfg_ma;
+    w[2] = (uint32_t)h.desc_known << 31 | (uint32_t)h.contr_ma << 16 | h.characteristics;
+    w[3] = h.nports | (uint32_t)(h.self_powered != 0) << 8 |
+           (uint32_t)h.port[0].budget_ma << 16;
+    w[4] = w[5] = 0;
+    nspire_padlog_add6(PL_HUB, PL_HUB_BUDGET, PL_HUBW_HUB, 0, w);
+    nspire_padlog_milestone6(PL_HUB, PL_HUB_BUDGET, PL_HUBW_HUB, 0, w);
+  }
+  hub_waiting_watch(&h);
+  why = hub_budget_judge(&h, &sum, &n);
+  hb_sum = sum;
+  if (why && !hb_over)
+  {
+    hb_over = 1;
+    /* (one toast for one event: a dongle held after the hub lost power twice has said it, Bluetooth's) */
+    hb_toast = !(nspire_bt_glue_hub_held && nspire_bt_glue_hub_held());
+    plog("hub power: more asked than this hub can pass on: %u mA declared (the hub's own %u mA and %u device(s)), "
+         "the rules' 100 mA a port and 500 mA in all for a hub with no power of its own", sum, (unsigned)h.cfg_ma, n);
+    nspire_padlog_add(PL_HUB, PL_HUB_BUDGET, PL_HUBW_OVER, (int)why, sum, h.cfg_ma, n);
+    nspire_padlog_milestone(PL_HUB, PL_HUB_BUDGET, PL_HUBW_OVER, (int)why, sum, h.cfg_ma, n);
+    for (i = 0; i < USBPAD_OS_HUBPOW_PORTS; i++)
+    {
+      const struct usbpad_os_hubpow_port *p = &h.port[i];
+      uint32_t w0 = (uint32_t)p->vid << 16 | p->pid, w1 = p->ma | (uint32_t)p->budget_ma << 16,
+               w2 = p->attr | (uint32_t)(p->configured != 0) << 8 | (uint32_t)p->cls << 16;
+
+      if (p->state != USBPAD_OS_PW_KNOWN)
+        continue;
+      nspire_padlog_add(PL_HUB, PL_HUB_BUDGET, PL_HUBW_DEV, (int)i + 1, w0, w1, w2);
+      nspire_padlog_milestone(PL_HUB, PL_HUB_BUDGET, PL_HUBW_DEV, (int)i + 1, w0, w1, w2);
+    }
+    nspire_padlog_request("more asked of the hub than it can pass on");
+  }
+  else if (!why && hb_over)
+    hub_budget_clear(h.self_powered ? 2 : 1);
+}
+
+int nspire_usbhub_over_budget(void)
+{
+  return started && hub_in && hb_over;
+}
+
+const char *nspire_usbhub_power_words(void)
+{
+  if (nspire_usbhub_over_budget())
+    return hb_refused ? PADSTATUS_DEV_POWER : PADSTATUS_HUBPOWER_TEXT;
+  return started && hub_in && hb_dropped ? PADSTATUS_DEV_DROPPED : quick_words();
+}
+#else
+int nspire_usbhub_over_budget(void) { return 0; }
+const char *nspire_usbhub_power_words(void) { return quick_words(); }
+unsigned nspire_usbhub_lost(void) { return 0; }
+#define hb_over 0
 #endif
 
 /* Hub 5: everything the devices on the hub bring in, from any of them: a
@@ -2870,7 +3421,7 @@ static void hub_recover_ask(const struct usbpad_os_info *f, int why)
   rec_work = f->matches + f->attaches + f->detaches;
   rec_retry_at = nspire_ticks();
   rec_refused = 0;
-  plog("hub: maybe dead (%s): checked again at the next point between game frames",
+  plog("hub: maybe dead (%s): checked again at the next point between game frames (or in the menus, no drive in)",
        why == PL_HUBR_WHY_POWER ? "its power fell and nothing on it answers since" : "the OS's explore does not run");
 }
 
@@ -3067,10 +3618,15 @@ int nspire_usbhub_doubtful(void)
 }
 
 /* Hub 5: right before the cut: the same hub, still silent, and not
- * answering a request itself; then the restart. In a game only (never from
- * the menus, where a save or a load of the drive may come next), never
- * while a state or the game's save is being written. 1 when something was
- * done (asked, cut or let go). */
+ * answering a request itself; then the restart. In a game, or in the menus
+ * when no USB drive is in (a save or a load of the drive may come next
+ * there), never while a state or the game's save is being written. 1 when
+ * something was done (asked, cut or let go).
+ * (2026-12-04) The menus were left out altogether until then: on Dec 4 the
+ * dock's explore stuck at 826 s while controllers were plugged into it
+ * from the menus, "maybe dead" was said at 845 s, and nothing was done in
+ * the 100 s before the exit ("none connect"); on Nov 21 the same stuck
+ * explore, in a game, was restarted and the 8BitDo attached 2.5 s later. */
 static int hub_recover_point(int in_game)
 {
   const struct usbpad_os_info *f = usbpad_os_info();
@@ -3083,7 +3639,8 @@ static int hub_recover_point(int in_game)
     hub_recover_cancel(1);
     return 0;
   }
-  if (!in_game || !started || bursting || nspire_link_state() != LINK_OFF || link_cable_fast_up() ||
+  if ((!in_game && nspire_usbms_active && nspire_usbms_active()) || !started || bursting ||
+      nspire_link_state() != LINK_OFF || link_cable_fast_up() ||
       !nspire_os_ready() || !nspire_timer_runs() || (nspire_drive_os_callbacks && nspire_drive_os_callbacks()) ||
       (states_save_busy && states_save_busy()) || (nspire_backup_busy && nspire_backup_busy()))
     return 0;
@@ -3178,16 +3735,37 @@ static int hub_recover_point(int in_game)
 static void hub_poll(void)
 {
   const struct usbpad_os_info *f = usbpad_os_info();
-  int busy;
+  int busy, left;
 
   if (!rec_probing)
     (void)hub_probe_poll(0);   /* (an ended request block freed at once, whatever became of its hub) */
   hub_recover_poll(f);
 
-  if (hub_in && (usb_port() <= 0 || nspire_padlog_wires_gone() != hub_wires))
+  left = hub_in && (usb_port() <= 0 || nspire_padlog_wires_gone() != hub_wires);
+  if (left || hub_supply_off)
   {
+    /* 3809561 on the CX II: the dock vanished, the adapter remained in,
+     * and TI held A_BUS_DROP with no A_BUS_REQ or A_VBUS for 176 s.
+     * Unplugging only the dock with VBUS still valid is a different case. */
+    uint32_t w[NSPIRE_USB_RAW];
+    hub_supply_off = !rec_wait && !nspire_arb_cycling() && usb_port() > 0 &&
+                     nspire_usb_raw(w) == 2 &&
+                     (w[0] & (OTGCSR_DEV_B_BIT | OTGCSR_A_VBUS_BIT | OTGCSR_A_BUS_DROP_BIT |
+                              OTGCSR_A_BUS_REQ_BIT)) == OTGCSR_A_BUS_DROP_BIT;
+  }
+  if (left)
+  {
+#ifdef HUB_BUDGET
+    /* (r19-usb) by itself: the adapter still in, no restart of ours */
+    if (usb_port() > 0 && !rec_wait && !nspire_arb_cycling())
+      hub_left_alone(f);
+    hb_dropped = 0;
+    memset(hb_wait, 0, sizeof(hb_wait));
+#endif
     hub_in = hub_active = hub_msg = hub_news = 0;
     blip_on = blip_watch = wedge_on = 0;
+    if (rx_port)
+      rx_on = rx_gone = 0;   /* (r19-usb: an idle receiver on it went with it) */
     if (!rec_wait || usb_port() <= 0)
     {
       hub_recover_cancel(1);
@@ -3241,6 +3819,10 @@ static void hub_poll(void)
     else
       dead_on = 0;
   }
+#ifdef HUB_BUDGET
+  if (!hub_in)
+    hub_budget_clear(3);   /* (r19-usb: the hub left, or its mode ended) */
+#endif
   if (!hub_in)
   {
     /* A device offered at device level while one of ours was attached
@@ -3265,6 +3847,9 @@ static void hub_poll(void)
   hub_power_watch(f);   /* Hub 5 */
 #ifdef USBPAD_OS_HAS_HUBTREE
   hub_watch();
+#endif
+#ifdef HUB_BUDGET
+  hub_budget_watch();   /* (r19-usb) what its devices declare */
 #endif
 #ifdef USBPAD_OS_HAS_EXPLORE
   /* (2026-11-17) a port of the hub changed (HUB_NEWS_MS, above); a flag our
@@ -3430,16 +4015,160 @@ static void hub_point(int in_game)
 }
 #else
 int nspire_usbhub_present(void) { return 0; }
+int nspire_usbhub_supply_off(void) { return 0; }
 int nspire_usbhub_busy(void) { return 0; }
 int nspire_usbhub_recovering(void) { return 0; }
 int nspire_usbhub_doubtful(void) { return 0; }
 int nspire_hub_recovering(void) { return 0; }
+int nspire_usbhub_over_budget(void) { return 0; }
+const char *nspire_usbhub_power_words(void) { return NULL; }
+unsigned nspire_usbhub_lost(void) { return 0; }
+#define hb_over 0
 #define hub_in 0
 #define hub_active 0
 #define hub_news 0
 static void hub_poll(void) {}
 static void hub_point(int in_game) { (void)in_game; }
 #endif
+
+/* ---- (r19-quiet) the USB tree, for the storage rule (nspire_usbquiet.h) ----
+ * What changed and when: a hub in or out, a hub port's letters, with a hub
+ * in a device onto the adapter's wires or an offer (the adapter's own port is
+ * busy for its come-up and its try alone); a try in flight from an offer (not the hub's
+ * own) to its verdict (nspire_padlog_try_end), a pad in, or TREE_TRY_MAX_MS
+ * (a second device on a hub gets no verdict of its own). Each poll_driver, at
+ * its end: before the OS's ticks its caller asks for (the marker's moment). */
+#define TREE_TRY_MAX_MS 15000
+static u32 tree_at, tree_try_at, tree_offers, tree_hubs, tree_ends, tree_wires, tree_wires_gone;
+static int tree_set, tree_hub, tree_try, tree_init;
+#ifdef USBPAD_OS_HAS_HUBTREE
+static u32 tree_w0, tree_w1;
+#endif
+static char tree_what[72];
+
+static void tree_note(const char *what)
+{
+  tree_at = nspire_ticks();
+  tree_set = 1;
+  snprintf(tree_what, sizeof(tree_what), "%s", what);
+}
+
+static void tree_watch(void)
+{
+  u32 offers = offer_count(), hubs = 0, ends = nspire_padlog_try_ends(), wires = nspire_padlog_wires_counter();
+  u32 wires_gone = nspire_padlog_wires_gone();
+
+#ifdef USBPAD_OS_HAS_HUB
+  hubs = usbpad_os_info()->hubs;
+#endif
+  if (!tree_init)
+  {
+    tree_init = 1;
+    tree_offers = offers;
+    tree_hubs = hubs;
+    tree_ends = ends;
+    tree_wires = wires;
+    tree_wires_gone = wires_gone;
+  }
+  if ((hub_in != 0) != tree_hub)
+  {
+    tree_hub = hub_in != 0;
+    tree_note(tree_hub ? "a USB hub came onto the port" : "the USB hub left the port");
+    if (!tree_hub)
+      nspire_usb_quiet_gone("the USB hub left the port");
+  }
+#ifdef USBPAD_OS_HAS_HUBTREE
+  if (hub_in && (hub_ports_w0 != tree_w0 || hub_ports_w1 != tree_w1))
+  {
+    char t[72];
+    unsigned i;
+
+    /* (2026-12-02) a device gone from a hub port: QUIET_GONE_MS, not only the change's 3 s */
+    for (i = 0; i < 8; i++)
+    {
+      unsigned was = (i < 4 ? tree_w0 >> (8 * i) : tree_w1 >> (8 * (i - 4))) & 0xFFu;
+      unsigned b = (i < 4 ? hub_ports_w0 >> (8 * i) : hub_ports_w1 >> (8 * (i - 4))) & 0xFFu;
+      if ((was & USBPAD_OS_HUBP_CONNECTED) && !(b & USBPAD_OS_HUBP_CONNECTED))
+      {
+        nspire_usb_quiet_gone("a device left a hub port");
+        break;
+      }
+    }
+    for (i = 0; i < 8; i++)
+    {
+      unsigned was = (i < 4 ? tree_w0 >> (8 * i) : tree_w1 >> (8 * (i - 4))) & 0xFFu;
+      unsigned b = (i < 4 ? hub_ports_w0 >> (8 * i) : hub_ports_w1 >> (8 * (i - 4))) & 0xFFu;
+      if (b != was)
+        break;
+    }
+    if (i < 8)
+    {
+      unsigned b = (i < 4 ? hub_ports_w0 >> (8 * i) : hub_ports_w1 >> (8 * (i - 4))) & 0xFFu;
+      snprintf(t, sizeof(t), "hub port %u: %s", i + 1, !(b & USBPAD_OS_HUBP_CONNECTED) ? "nothing connected" :
+               (b & USBPAD_OS_HUBP_DEVICE) ? "the OS made a device of it" : "a device connected, not set up yet");
+      tree_note(t);
+    }
+  }
+  tree_w0 = hub_ports_w0;
+  tree_w1 = hub_ports_w1;
+#endif
+  /* (the adapter's own port: busy while its come-up and its try last, the 3 s after a change are a hub's) */
+  if (wires != tree_wires)
+  {
+    tree_wires = wires;
+    if (hub_in)
+      tree_note("a device came onto the adapter's wires");
+  }
+  /* (2026-12-02) ...and QUIET_GONE_MS after a device left its wires, hub or not: the TP-Link pulled from the
+   * adapter on 70e9ce2, the pad log written 0.24 s later, the CX II frozen */
+  if (wires_gone != tree_wires_gone)
+  {
+    tree_wires_gone = wires_gone;
+    nspire_usb_quiet_gone("a device left the adapter's port");
+  }
+  if (offers != tree_offers)
+  {
+    if (hubs == tree_hubs)
+    {
+      tree_try = 1;
+      tree_try_at = nspire_ticks();
+    }
+    tree_offers = offers;
+    tree_hubs = hubs;
+    if (hub_in)
+      tree_note("the OS offered a device on the hub");
+  }
+  if (ends != tree_ends)
+  {
+    tree_ends = ends;
+    tree_try = 0;
+  }
+  if (tree_try && (usbpad_count() ||
+                   (u64)(nspire_ticks() - tree_try_at) * 1000 >= (u64)TREE_TRY_MAX_MS * NSPIRE_TICK_HZ))
+    tree_try = 0;
+  nspire_usb_quiet_poll();
+}
+
+unsigned nspire_usbpad_tree(uint32_t *since_ms, const char **what)
+{
+  unsigned bits = 0;
+
+  *since_ms = started && tree_set ? (u32)((u64)(nspire_ticks() - tree_at) * 1000 / NSPIRE_TICK_HZ) : ~0u;
+  *what = tree_what;
+  if (!started)
+    return 0;
+#ifdef USBPAD_OS_HAS_HUBTREE
+  if (hub_in && (hub_wait_mask & ~hub_gave_mask))
+    bits |= QUIET_TREE_HUB_WAITING;
+#endif
+  if (hub_in && hub_news)
+    bits |= QUIET_TREE_HUB_NEWS;
+  if (cu.on && nspire_link_state() == LINK_OFF && !nspire_link_cable_present())
+    bits |= QUIET_TREE_COMEUP;
+  if (tree_try)
+    bits |= QUIET_TREE_TRY;
+  return bits;
+}
 
 /* One poll of the driver and of what the port, the OS and the driver did
  * (the keys' and the burst's). Returns whether the OS is wanted; *attach:
@@ -3513,6 +4242,7 @@ static int poll_driver(int *attach)
   /* (2026-11-17) and for HUB_NEWS_MS after a port of the hub changed */
   if (hub_in && (hub_active || hub_news) && nspire_link_state() != LINK_LINKED)
     *attach = 1;
+  tree_watch();   /* (r19-quiet) */
   return *attach || want;
 }
 
@@ -3646,8 +4376,12 @@ static void cu_point(int in_game)
    * menus, as the come-up's own) */
   if (phy_cycle_due)
   {
-    phy_cycle_due = 0;
-    nspire_arb_comeup_cycle();
+    /* (r19-usb) refused now (the arbiter's owner not yet WAIT at gpSP's
+     * start, a CX II log of 492b4be: the restart was lost and the device
+     * stayed suspended): asked again at the next points, 10 s at most */
+    if (nspire_arb_comeup_cycle() != -3 ||
+        (u64)(nspire_ticks() - phy_cycle_at) * 1000 >= (u64)10000 * NSPIRE_TICK_HZ)
+      phy_cycle_due = 0;
     return;
   }
   if (!cu.on)
@@ -3883,7 +4617,7 @@ uint32_t nspire_usbpad_keys(void)
 #endif
   keys = pad_keys(0) | pad_keys(1);
   note_input();
-  if (settings_missing && usbpad_count())
+  if (settings_missing && usbpad_count() && nspire_usb_quiet_for_writes())   /* (r19-quiet: else at a later poll) */
   {
     char path[600];
     const struct usbpad_state *pad = usbpad_state(usbpad_state(0)->connected ? 0 : 1);
@@ -3893,6 +4627,75 @@ uint32_t nspire_usbpad_keys(void)
     write_settings(path, pad);
   }
   return keys;
+}
+
+static u32 n_wait_looks;
+
+void nspire_usbpad_wait_look(void)
+{
+#if USBPAD_API_LEVEL >= 8
+  if (!started || bursting || !usbpad_count())
+    return;
+  if (!padwin_off && nspire_os_ready() && nspire_link_state() == LINK_OFF && !link_cable_fast_up() &&
+      !(nspire_audio_serves_os && nspire_audio_serves_os()))
+    pad_irq_window();
+  usbpad_poll_input();
+  n_wait_looks++;
+#endif
+}
+
+int nspire_usbpad_peek(int slot, uint32_t *reports, uint32_t *buttons)
+{
+  const struct usbpad_state *st;
+
+  if (!started || slot < 0 || slot > 1)
+    return 0;
+  st = usbpad_state(slot);
+  if (!st || !st->connected)
+    return 0;
+  *reports = st->reports;
+  *buttons = st->buttons;
+  return 1;
+}
+
+uint32_t nspire_usbpad_latch_keys(void)
+{
+#if USBPAD_API_LEVEL >= 8
+  if (!started || bursting || !usbpad_count())
+    return keys;
+  if (!padwin_off && nspire_os_ready() && nspire_link_state() == LINK_OFF && !link_cable_fast_up() &&
+      !(nspire_audio_serves_os && nspire_audio_serves_os()))
+    pad_irq_window();
+  usbpad_poll_input();
+  return pad_keys(0) | pad_keys(1);
+#else
+  return keys;
+#endif
+}
+
+uint32_t nspire_usbpad_frame_keys(void)
+{
+#if USBPAD_API_LEVEL >= 8
+  u32 windows = padwin_windows;
+  u32 sampled = nspire_usbpad_keys();
+  if (!started || bursting || !usbpad_count() || nspire_link_state() != LINK_OFF || link_cable_fast_up())
+    return sampled;
+#ifdef NSPIRE_HOST
+  int host_latency_before(void) __attribute__((weak));
+  if (host_latency_before && host_latency_before())
+    return sampled;
+#endif
+  /* One pending USB interrupt suffices. A regular poll can already have
+   * taken it, or the streaming sound adapter can be serving the bus. */
+  if (windows == padwin_windows && !padwin_off && nspire_os_ready() &&
+      !(nspire_audio_serves_os && nspire_audio_serves_os()))
+    pad_irq_window();
+  usbpad_poll_input();
+  keys = pad_keys(0) | pad_keys(1);
+  return keys;
+#else
+  return nspire_usbpad_keys();
+#endif
 }
 
 /* A USB controller's, else a Bluetooth one's (the same kinds: usbpad.h's). */
@@ -3996,6 +4799,11 @@ static void toast_text(const struct usbpad_event *ev, char *text, unsigned size)
 #if USBPAD_API_LEVEL >= 6
   /* R10b: a pad the driver knows whose bring-up failed (the Controller
    * page says where): "Switch Pro didn't start", not "not supported" */
+  /* (2026-12-02) behind a hub, a pipe's open that TI's OS timed out (its CLEAR_FEATURE through the hub, 5 s):
+   * the same controller starts at once straight on the adapter */
+  else if (ev->type == USBPAD_EV_UNSUPPORTED && ev->step && ev->kind && hub_in &&
+           (ev->step == USBPAD_STEP_IN_OPEN || ev->step == USBPAD_STEP_OUT_OPEN))
+    snprintf(text, size, "%s: plug it straight in, not the hub", ev->name);
   else if (ev->type == USBPAD_EV_UNSUPPORTED && ev->step && ev->kind)
     snprintf(text, size, "%s didn't start. Plug it in again.", ev->name);
 #endif
@@ -4081,7 +4889,7 @@ void nspire_usbpad_frame(uint32_t hotkeys)
       if (t)
       {
         nspire_osd_message("%s", t);
-        nspire_padlog_add(PL_TOAST, 1, 0, 0, 0, 0, 0);
+        nspire_padlog_add(PL_TOAST, 1, 0, 0, nspire_padstatus_last(), 0, 0);
         toasted = 1;
         toast_at = now;
         return;
@@ -4090,8 +4898,21 @@ void nspire_usbpad_frame(uint32_t hotkeys)
   }
   if (toasted && now - toast_at < TOAST_GAP)
     return;
-  while (queued && stale(0))
-    drop(0);
+#ifdef HUB_BUDGET
+  /* (r19-usb) more asked of the hub than it can pass on: said once each time it begins */
+  if (hb_toast)
+  {
+    hb_toast = 0;
+    nspire_osd_message("%s", PADSTATUS_HUBPOWER_TOAST);
+    nspire_padlog_add(PL_TOAST, 2, 0, 0, 0, 0, 0);
+    nspire_padstatus_asked();   /* (the plug's one message that asks) */
+    toasted = 1;
+    toast_at = now;
+    return;
+  }
+#endif
+  while (queued && (stale(0) || (hb_over && queue[0].type == USBPAD_EV_NEEDS_POWER)))
+    drop(0);   /* (r19-usb: a pad's "needs more power" is the hub's toast's, said already) */
   if (!queued)
     return;
   ev = queue[0];
@@ -4103,6 +4924,7 @@ void nspire_usbpad_frame(uint32_t hotkeys)
   if (ev.type == USBPAD_EV_CONNECTED)
   {
     nspire_osd_withdraw(PADSTATUS_TOAST_TEXT);
+    nspire_osd_withdraw(PADSTATUS_DOCK_OFF_TOAST);
     nspire_osd_withdraw(ARB_REPLUG_TEXT);
   }
   else if (ev.type != USBPAD_EV_DISCONNECTED)

@@ -73,15 +73,31 @@
  * a line each: player 1's frame, the cycle it started at (counted from
  * linking), this GBA's SIOCNT then, and player 1's and player 2's words
  * (hex), as the two GBAs' SIOMULTI0 and SIOMULTI1 get them. Both players can
- * write one; they're the same but for SIOCNT. */
+ * write one; they're the same but for SIOCNT.
+ *
+ * The two clocks kept in step (link_clock below): each gpsp-host runs at its
+ * own pace in wall time, and a look (a receive that doesn't wait, the
+ * controls read at a watch) found only what the other had sent so far: on a
+ * busy machine a message already due was not there yet, and the link ran
+ * slower in virtual time (link_real_model 24.97 frames a second for 30). Each
+ * side now says its virtual time in a small file beside the socket
+ * (PATH.clock), and a look at T first waits, in wall time only, for the
+ * other's time to pass T (or for the other to be waiting on this side's
+ * next packet): whatever the other sends up to T is on the socket then. At
+ * the same T on both, player 2 goes first. So every run is the same, however
+ * busy the machine. */
 
 #include <errno.h>
+#include <fcntl.h>
+#include <linux/futex.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -178,21 +194,248 @@ static int linked_protocol;
 static int links, was_linked;   /* times linked; linked at the last frame */
 static long hellos;                 /* hellos sent (MSG_HELLO 1, MSG_HELLO_EXT 8) */
 
+/* ---- The two clocks kept in step (see the top) ----
+ *
+ * PATH.clock, mapped by both: each side's virtual time, the packets it sent
+ * and took (messages and controls), and whether it is waiting: at a look
+ * (looking, for the other's time to pass need) or for the other's next
+ * packet (blocked: nothing comes from it until this side sends). A look at T
+ * goes on once the other's time is past T, or the other is blocked having
+ * taken every packet this side sent (it sends nothing until it gets one, and
+ * this side's next is at T or later), or it is gone (its socket's end then
+ * comes at its last time, link_clock_end), or both look at the same T and
+ * this is player 2. Not with --link-peer legacy (e24876d's has no such
+ * file). Waiting takes no virtual time. */
+struct link_clock
+{
+  double clock[2];
+  double need[2];
+  uint32_t looking[2], blocked[2], gone[2];
+  uint32_t sent[2], taken[2];
+  uint32_t seq[2];   /* a futex word each: moved when that side's state did */
+};
+static struct link_clock *lc;
+static int lc_me;                 /* 0: player 1 (the listener), 1: player 2 */
+static double lc_woke_need = -1;  /* the other's need this side last woke it for */
+/* GPSP_HOST_LINK_STALL_S: wall seconds a look waits for the other's clock before it says so (a hang guard,
+ * never reached by a run that ends: the other gives up on its own long before) */
+static double lc_stall_s = 300;
+
+static double wall_now(void)
+{
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+static void lc_wake(void)
+{
+  __atomic_add_fetch(&lc->seq[lc_me], 1, __ATOMIC_SEQ_CST);
+  syscall(SYS_futex, &lc->seq[lc_me], FUTEX_WAKE, 1 << 30, NULL, NULL, 0);
+}
+
+/* host_hw.c's pass_time: this side's virtual time moved */
+void host_link_time(double t)
+{
+  int o;
+
+  if (!lc)
+    return;
+  o = 1 - lc_me;
+  __atomic_store(&lc->clock[lc_me], &t, __ATOMIC_RELEASE);
+  if (__atomic_load_n(&lc->looking[o], __ATOMIC_ACQUIRE))
+  {
+    double need;
+    __atomic_load(&lc->need[o], &need, __ATOMIC_ACQUIRE);
+    if (t > need && need != lc_woke_need)
+    {
+      lc_woke_need = need;
+      lc_wake();
+    }
+  }
+}
+
+static void lc_count(int sent)
+{
+  if (lc)
+    __atomic_add_fetch(sent ? &lc->sent[lc_me] : &lc->taken[lc_me], 1, __ATOMIC_SEQ_CST);
+}
+
+/* Whether a look at T can read the socket now (see above). */
+static int lc_ready(double t)
+{
+  int o = 1 - lc_me;
+  double other, need;
+
+  if (__atomic_load_n(&lc->gone[o], __ATOMIC_ACQUIRE))
+    return 1;
+  __atomic_load(&lc->clock[o], &other, __ATOMIC_ACQUIRE);
+  if (other > t)
+    return 1;
+  if (__atomic_load_n(&lc->blocked[o], __ATOMIC_ACQUIRE) &&
+      __atomic_load_n(&lc->taken[o], __ATOMIC_ACQUIRE) == __atomic_load_n(&lc->sent[lc_me], __ATOMIC_ACQUIRE))
+    return 1;
+  __atomic_load(&lc->need[o], &need, __ATOMIC_ACQUIRE);
+  return lc_me == 1 && __atomic_load_n(&lc->looking[o], __ATOMIC_ACQUIRE) && need >= t;
+}
+
+/* A look at this side's time: waits (wall time) until what the other sends up to now is on the socket. */
+static void lc_sync(void)
+{
+  double t = host_hw_now(), since = -1;
+  int o = 1 - lc_me;
+
+  if (!lc || fd < 0 || lc_ready(t))
+    return;
+  __atomic_store(&lc->need[lc_me], &t, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&lc->looking[lc_me], 1, __ATOMIC_SEQ_CST);
+  lc_wake();   /* (the other may look at the same T: player 2 goes on then) */
+  for (;;)
+  {
+    uint32_t s = __atomic_load_n(&lc->seq[o], __ATOMIC_SEQ_CST);
+    struct timespec ten_ms = { 0, 10000000 };
+    struct pollfd p = { fd, 0, 0 };
+
+    if (lc_ready(t))
+      break;
+    /* its process ended without a word (a crash, a reset's _exit): its socket's end is all there is */
+    if (poll(&p, 1, 0) == 1 && (p.revents & (POLLHUP | POLLERR)))
+      break;
+    if (since < 0)
+      since = wall_now();
+    else if (wall_now() - since > lc_stall_s)
+    {
+      double other;
+      __atomic_load(&lc->clock[o], &other, __ATOMIC_ACQUIRE);
+      fprintf(stderr, "gpsp-host: link: the other gpsp-host's clock stood at %.3f s for %.0f s of wall time "
+              "(this side's at %.3f s): a hang? (GPSP_HOST_LINK_STALL_S)\n", other, lc_stall_s, t);
+      break;
+    }
+    syscall(SYS_futex, &lc->seq[o], FUTEX_WAIT, s, &ten_ms, NULL, 0);
+  }
+  __atomic_store_n(&lc->looking[lc_me], 0, __ATOMIC_SEQ_CST);
+}
+
+/* host_usbpad.c's "pad sync": whether the two clocks are kept in step */
+int host_link_in_step(void)
+{
+  return lc != NULL && fd >= 0;
+}
+
+/* Waiting on the socket for the other's next packet (link_cable_receive's wait): on, off. */
+static void lc_blocked(int on)
+{
+  if (!lc)
+    return;
+  __atomic_store_n(&lc->blocked[lc_me], (uint32_t)on, __ATOMIC_SEQ_CST);
+  if (on)
+    lc_wake();
+}
+
+/* The other side's socket ended (recv 0): before its last time, at a look, it hasn't yet (1: not yet). */
+static int lc_end_not_yet(void)
+{
+  double other;
+
+  if (!lc || !__atomic_load_n(&lc->gone[1 - lc_me], __ATOMIC_ACQUIRE))
+    return 0;
+  __atomic_load(&lc->clock[1 - lc_me], &other, __ATOMIC_ACQUIRE);
+  return host_hw_now() < other;
+}
+
+static void lc_exit(void)
+{
+  if (!lc)
+    return;
+  host_link_time(host_hw_now());
+  __atomic_store_n(&lc->gone[lc_me], 1, __ATOMIC_SEQ_CST);
+  lc_wake();
+}
+
+static int lc_map(const char *path, int create, int me)
+{
+  char name[4200];
+  int f;
+  void *m;
+
+  if (legacy || snprintf(name, sizeof(name), "%s.clock", path) >= (int)sizeof(name))
+    return 0;
+  f = open(name, create ? O_RDWR | O_CREAT | O_TRUNC : O_RDWR, 0644);
+  if (f < 0 || (create && ftruncate(f, 4096) != 0))
+  {
+    if (f >= 0)
+      close(f);
+    return -1;
+  }
+  m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0);
+  close(f);
+  if (m == MAP_FAILED)
+    return -1;
+  lc = m;
+  lc_me = me;
+  if (getenv("GPSP_HOST_LINK_STALL_S"))
+    lc_stall_s = atof(getenv("GPSP_HOST_LINK_STALL_S"));
+  host_link_time(host_hw_now());
+  atexit(lc_exit);
+  return 0;
+}
+
+/* bind or connect to a socket path of any length (sun_path holds 107 characters): by its name in its folder */
+static int at_path(int s, const char *path, int do_bind)
+{
+  struct sockaddr_un addr;
+  const char *slash = strrchr(path, '/'), *name = slash ? slash + 1 : path;
+  int here = -1, rc;
+
+  memset(&addr, 0, sizeof(addr));
+  addr.sun_family = AF_UNIX;
+  if (strlen(path) < sizeof(addr.sun_path))
+    name = path;
+  else if (strlen(name) >= sizeof(addr.sun_path))
+  {
+    errno = ENAMETOOLONG;
+    return -1;
+  }
+  else
+  {
+    char dir[4200];
+    snprintf(dir, sizeof(dir), "%.*s", (int)(slash - path), path);
+    here = open(".", O_RDONLY | O_DIRECTORY);
+    if (here < 0 || chdir(dir[0] ? dir : "/") != 0)
+    {
+      if (here >= 0)
+        close(here);
+      return -1;
+    }
+  }
+  strcpy(addr.sun_path, name);
+  if (do_bind)
+  {
+    unlink(name);   /* a socket file left by an earlier run is in the way */
+    rc = bind(s, (struct sockaddr *)&addr, sizeof(addr));
+  }
+  else
+    rc = connect(s, (struct sockaddr *)&addr, sizeof(addr));
+  if (here >= 0)
+  {
+    int e = errno;
+    if (fchdir(here) != 0)
+      rc = -1;
+    close(here);
+    errno = e;
+  }
+  return rc;
+}
+
 /* gpsp-host's --link PATH: connects to the other gpsp-host, or waits for it
  * (up to a minute). --link-delay: how long a message takes, one way. */
 int host_link_setup(const char *path, int which_player, double delay_ms, int legacy_peer)
 {
-  struct sockaddr_un addr;
   int listener, i;
 
   player = which_player;
   legacy = legacy_peer;
   delay = legacy ? 0 : delay_ms / 1000.0;
-  memset(&addr, 0, sizeof(addr));
-  addr.sun_family = AF_UNIX;
-  if (strlen(path) >= sizeof(addr.sun_path))
-    return -1;
-  strcpy(addr.sun_path, path);
 
   /* Player 2 (or the second to start) connects; player 1 waits, so two
    * started at once don't both wait. */
@@ -201,8 +444,14 @@ int host_link_setup(const char *path, int which_player, double delay_ms, int leg
     fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
     if (fd < 0)
       return -1;
-    if (player != 1 && connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0)
+    if (player != 1 && at_path(fd, path, 0) == 0)
+    {
+      if (lc_map(path, 0, 1) != 0)
+        fprintf(stderr, "gpsp-host: no %s.clock beside the link's socket: %s\n", path, strerror(errno));
       return 0;
+    }
+    if (errno == ENAMETOOLONG)
+      break;
     close(fd);
     fd = -1;
     if (player == 2)
@@ -211,12 +460,12 @@ int host_link_setup(const char *path, int which_player, double delay_ms, int leg
   if (player == 2)
     return -1;
 
-  /* The first one here: wait for the other. A socket file left by an
-   * earlier run is in the way. */
+  /* The first one here: wait for the other (the clocks' file first: the
+   * other maps it once connected). */
   listener = socket(AF_UNIX, SOCK_SEQPACKET, 0);
-  unlink(path);
-  if (listener < 0 || bind(listener, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
-      listen(listener, 1) != 0)
+  if (lc_map(path, 1, 0) != 0)
+    fprintf(stderr, "gpsp-host: can't make %s.clock beside the link's socket: %s\n", path, strerror(errno));
+  if (listener < 0 || at_path(listener, path, 1) != 0 || listen(listener, 1) != 0)
   {
     fd = -1;
     return -1;
@@ -309,6 +558,7 @@ static void send_control(int what)
   memcpy(packet, &at, STAMP);
   packet[STAMP] = (uint8_t)what;
   send(fd, packet, sizeof(packet), MSG_NOSIGNAL);
+  lc_count(1);
 }
 
 /* This side connects to the other's service (once a connection). */
@@ -364,7 +614,7 @@ int link_cable_ready(void)
      * ahead of it under load and gave up (ONE_CHANNEL_S): a few ms of wall
      * time a frame for it, no virtual time. */
     struct pollfd p = { fd, POLLIN, 0 };
-    if (poll(&p, 1, 20) > 0)
+    if (!lc && poll(&p, 1, 20) > 0)   /* (the clocks in step: take_controls had all there is) */
       take_controls();
   }
   if (peer_connected)
@@ -529,6 +779,7 @@ static void send_queued(void)
     memcpy(packet, &at, STAMP);
     memcpy(packet + STAMP, queued[i], queued_len[i]);
     send(fd, packet, STAMP + queued_len[i], MSG_NOSIGNAL);
+    lc_count(1);
     free(queued[i]);
   }
   queued_n = 0;
@@ -896,6 +1147,7 @@ int link_cable_send(const void *msg, unsigned len)
     if (legacy ? send(fd, msg, len, MSG_NOSIGNAL) != (ssize_t)len :
         send(fd, packet, STAMP + len, MSG_NOSIGNAL) != (ssize_t)(STAMP + len))
       return -1;
+    lc_count(1);
   }
   if (trace)
     trace_message(msg, len, 0);
@@ -996,13 +1248,26 @@ static int take(int wait_ms)
 
   if (hold_back(wait_ms))
     return 0;
+  if (!wait_ms)
+    lc_sync();
   for (;;)
   {
+    int got;
+
     if (fd < 0)
       return -1;
-    if (poll(&p, 1, wait_ms) == 0)
+    if (wait_ms)
+      lc_blocked(1);
+    got = poll(&p, 1, wait_ms);
+    if (wait_ms)
+      lc_blocked(0);
+    if (got == 0)
       return 0;
     n = legacy ? recv(fd, held + STAMP, MSG_BYTES, 0) : recv(fd, held, sizeof(held), 0);
+    if (n > 0)
+      lc_count(0);
+    else if (!wait_ms && lc_end_not_yet())
+      return 0;   /* the other quit, at a time this side hasn't reached */
     if (n <= 0)
     {
       snprintf(error, sizeof(error), "The link cable came out.");

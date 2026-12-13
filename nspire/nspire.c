@@ -1101,8 +1101,15 @@ void nspire_timer_report(char *text, u32 size)
 		tick_rate_report(text, size);
 }
 
+/* (2026-12-12) Called about once a millisecond while nspire_wait_until waits with nothing else to do (set by the
+ * frame's wait, nspire_frameskip.c): the controllers' interrupt windows (nspire_input_wait_look). */
+void (*nspire_wait_poll)(void);
+#define WAIT_POLL_TICKS ((NSPIRE_TICK_HZ + 999u) / 1000u)
+
 void nspire_wait_until(u32 tick)
 {
+	u32 now, polled_at;
+
 	if (!timer_works)
 	{
 		/* Without a timer, time only moves by waiting: games run unthrottled. */
@@ -1117,9 +1124,19 @@ void nspire_wait_until(u32 tick)
 	 * whenever the OS's tick comes before the frame is due (nspire_os.h). */
 	/* P2: sleeps here are spare time, counted apart (nspire_os_busy_slept). */
 	nspire_os_idle = 1;
-	while ((s32)(tick - nspire_ticks()) > 0)
+	polled_at = nspire_ticks();
+	while ((s32)(tick - (now = nspire_ticks())) > 0)
+	{
 		if (nspire_os_wanted)
 			nspire_os_sleep_before(tick);
+		/* (also after a sleep: the OS's tick is every 10 ms, the controllers' every 1 to 8) */
+		if (nspire_wait_poll && (now = nspire_ticks()) - polled_at >= WAIT_POLL_TICKS &&
+		    (s32)(tick - now) > (s32)WAIT_POLL_TICKS / 4)
+		{
+			polled_at = now;
+			nspire_wait_poll();
+		}
+	}
 	nspire_os_idle = 0;
 }
 

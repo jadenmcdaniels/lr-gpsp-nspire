@@ -542,6 +542,35 @@ static void test_mute_mono_and_full_buffer(void)
   clean();
 }
 
+static void test_live_volume(void)
+{
+  const uint8_t *p;
+  const int16_t *pcm;
+  struct nspire_audio_stats s;
+  unsigned start, end, quiet = 0, longest = 0;
+  reset(); connect(0);
+  frames(60, 1);
+  start = captured() / sizeof(*pcm);
+  nspire_audio_volume = 5;             /* half of the starting level */
+  frames(1, 1);
+  nspire_audio_stats(&s);
+  T_TRUE(s.rendering && !s.priming);
+  frames(30, 1);
+  end = fos_cap_bytes(&p) / sizeof(*pcm);
+  pcm = (const int16_t *)(const void *)p;
+  for (unsigned i = start; i < end; i++) {
+    quiet = pcm[i] ? 0 : quiet + 1;
+    if (quiet > longest) longest = quiet;
+  }
+  printf("    USB volume step: longest silence %.1f ms\n", 1000.0 * longest / (2 * s.rate));
+  T_TRUE(longest < 2 * s.rate / 1000); /* the continuous tone has no millisecond of silence */
+  T_TRUE(start >= s.rate / 10 && end >= start + s.rate / 10);
+  int before = peak(pcm, start - s.rate / 10, start);
+  int after = peak(pcm, end - s.rate / 10, end);
+  T_TRUE(before > 0 && abs(2 * after - before) <= 2);
+  clean();
+}
+
 static void test_audio_only_discovery(void)
 {
   reset();
@@ -572,18 +601,31 @@ static void test_native_44k(void)
   T_EQ(s.rate, 44100); T_TRUE(s.completions > 20); T_TRUE(any_nonzero(0));
   clean();
 
+  /* Repeat on EHCI, then swap adapters with the game still running. */
+  reset();
+  fos_set_hw(FOS_HW_EHCI);
+  T_EQ(fos_plug(&spec), 0);
+  __wrap_nspire_os_sleep(); nspire_audio_poll();
+  frames(30, 1); nspire_audio_stats(&s);
+  T_EQ(s.rate, 44100); T_TRUE(s.rendering && any_nonzero(0));
+  fos_unplug(); __wrap_nspire_os_sleep(); nspire_audio_poll();
+  nspire_audio_stats(&s);
+  T_TRUE(!s.rendering && s.priming);
+
   /* A 48 kHz-only adapter falls back to 48000 Hz when no single-split rate exists. */
   uint8_t cfg_48k[sizeof cfg_44k];
   memcpy(cfg_48k, cfg_44k, sizeof cfg_44k);
   cfg_48k[81] = 0x80; cfg_48k[82] = 0xBB; cfg_48k[83] = 0x00;
   cfg_48k[88] = 0xC8; cfg_48k[89] = 0x00;
-  reset();
-  fos_set_hw(FOS_HW_EHCI);
   struct fos_spec spec48 = {0x1234, 0x5679, cfg_48k, sizeof cfg_48k, 0};
   T_EQ(fos_plug(&spec48), 0);
   __wrap_nspire_os_sleep(); nspire_audio_poll();
+  unsigned start = captured();
+  frames(1, 1); nspire_audio_stats(&s);
+  T_EQ(s.rate, 48000); T_TRUE(s.rendering && s.priming);
+  T_EQ(any_nonzero(start), 0);
   frames(60, 1); nspire_audio_stats(&s);
-  T_EQ(s.rate, 48000); T_TRUE(s.completions > 20); T_TRUE(any_nonzero(0));
+  T_EQ(s.rate, 48000); T_TRUE(s.completions > 20); T_TRUE(any_nonzero(start));
   clean();
 }
 
@@ -735,6 +777,7 @@ int main(void)
   T_RUN(test_sync_resync);
   T_RUN(test_card_idle);
   T_RUN(test_mute_mono_and_full_buffer);
+  T_RUN(test_live_volume);
   T_RUN(test_audio_only_discovery);
   T_RUN(test_native_44k);
   T_RUN(test_detach_and_retire);

@@ -105,6 +105,12 @@ void nspire_tidy_save_folder(void);
 void nspire_file_list_start(void);
 void nspire_file_list_touched(void);
 void nspire_file_gone(const char *path);
+/* (r19-usb-quit) path renamed onto: no longer one that went */
+void nspire_file_back(const char *path);
+/* (r19-quiet) a file about to be opened to write (the fopen wrapper): one
+ * made outside the saves folder is remembered, so its going later is no
+ * change to the OS's list */
+void nspire_file_made(const char *path);
 int nspire_file_list_changed(void);
 const char *nspire_file_list_why(void);
 /* 1 if the saves folder had a file of this name (any case) at start (or

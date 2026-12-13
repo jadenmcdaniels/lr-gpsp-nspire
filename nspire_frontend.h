@@ -280,7 +280,4 @@ int nspire_load_state_slot(int slot);
 /* The slot the next save goes to, or -1 if every slot is used. */
 int nspire_save_target(void);
 
-/* The speed test (Graphics options). */
-void nspire_speed_test(void);
-
 #endif

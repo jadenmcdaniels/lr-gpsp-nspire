@@ -221,6 +221,17 @@ u32 analog_sensitivity_level = 4;
 char nspire_clock_crashed_rom[512];
 u32 nspire_brightness;
 uint32_t nspire_link_device;
+/* (r19-ui) an old level of ten read from older settings (nspire_brightness.c's, which drives the backlight) */
+u32 nspire_brightness_from_ten(u32 old_level)
+{
+  return old_level % 11 * 2;
+}
+/* (r19-quiet) the USB tree's storage rule (nspire_usbquiet.c): no USB here, always quiet */
+int nspire_usb_quiet_for_writes(void) { return 1; }
+void nspire_usb_quiet_held(unsigned what) { (void)what; }
+int nspire_usb_quiet_act(const char *what, int in_game) { (void)what; (void)in_game; return 1; }
+void nspire_usb_quiet_act_done(void) {}
+int nspire_usb_quiet_wait(const char *what, int band) { (void)what; (void)band; return 1; }
 
 /* ---- Setting a game up (not measured) ---- */
 

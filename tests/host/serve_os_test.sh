@@ -8,7 +8,7 @@
 # (host_hw.c states_save_serve). Its folders: $GPSP_TEST_BUILD/serve_os,
 # written over at each run.
 set -e
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" && cd "$(pwd -P)"   # (the real path: gpsp-host names its folders by it)
 BUILD=${GPSP_TEST_BUILD:-build}
 HOST=./$BUILD/gpsp-host
 GBA_TESTS=${GBA_TESTS:?set GBA_TESTS to a copy of github.com/jsmolka/gba-tests}

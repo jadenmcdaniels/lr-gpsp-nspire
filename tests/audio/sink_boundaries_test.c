@@ -27,6 +27,10 @@ int __wrap_nspire_os_sleep(void)
     nspire_audio_stats(&s);
     T_EQ(s.rendering, expect_rendering);
     T_EQ(device_paused, !expect_rendering && !expect_soft);
+    if (expect_rendering) {
+      T_EQ(s.priming, 0);
+      T_TRUE(s.buffered > 0);
+    }
     if (expect_soft)
       T_TRUE(s.buffered <= 96 + 44100 / 4);   /* (at most FADE_FRAMES faded and 250 ms of zeros) */
     observe_next_sleep = 0;
@@ -45,7 +49,7 @@ static void save_sound(u8 *out)
 
 static void test_discard_before_yield(void)
 {
-  enum { NORMAL, RESET, LOAD, MUTE, DISABLE, VOLUME, FAST_FORWARD, MENU };
+  enum { NORMAL, RESET, LOAD, MUTE, UNMUTE, DISABLE, VOLUME, MONO, BUFFER, PAUSED_FRAME, MENU };
   for (unsigned scenario = NORMAL; scenario <= MENU; scenario++) {
     struct nspire_audio_stats s;
     u8 state[4096];
@@ -66,23 +70,40 @@ static void test_discard_before_yield(void)
       cpu_ticks = saved_ticks;
       break;
     case MUTE: nspire_audio_volume = 0; break;
+    case UNMUTE:
+      nspire_audio_volume = 0;
+      frames(12, 1);
+      nspire_audio_stats(&s);
+      T_EQ(s.rendering, 0);
+      nspire_audio_volume = 10;
+      break;
     case DISABLE: nspire_audio_enabled = 0; break;
     case VOLUME: nspire_audio_volume = 5; break;
+    case MONO: nspire_audio_mono = 1; break;
+    case BUFFER: nspire_audio_buffer = 1; break;
     case MENU: nspire_audio_pause(); break;
     }
-    /* Force the very next poll to yield while old frames are still
-     * buffered. NORMAL is a control: polling must preserve live audio. */
+    /* A gain change can reuse the queued PCM. A mute, state or format
+     * change must stop that PCM from being submitted on this first yield. */
     unit_ticks += NSPIRE_TICK_HZ / 20;
-    expect_rendering = scenario == NORMAL;
+    expect_rendering = scenario == NORMAL || scenario == VOLUME;
     expect_soft = scenario == MENU;
     observe_next_sleep = 1;
     unsigned before = observations;
-    if (scenario == FAST_FORWARD)
+    if (scenario == PAUSED_FRAME)
       nspire_audio_frame_begin(0);
     else
       nspire_audio_poll();
     T_EQ(observe_next_sleep, 0);
     T_EQ(observations, before + 1);
+    if (scenario == UNMUTE) {
+      frames(1, 1);
+      nspire_audio_stats(&s);
+      T_TRUE(s.rendering && s.priming);
+      unsigned start = captured();
+      frames(12, 1);
+      T_TRUE(any_nonzero(start));
+    }
     clean();
   }
 }

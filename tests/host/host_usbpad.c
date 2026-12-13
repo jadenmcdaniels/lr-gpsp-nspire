@@ -124,6 +124,10 @@
  *                    offered again
  *   pad hub dip [MS]  the same fall of the power, which the hub rides out:
  *                    everything on it goes on working
+ *   pad in receiver / pad receiver on  (r19-usb) the 8BitDo receiver with no
+ *                    controller linked (2dc8:6013: never claimed); its
+ *                    controller switched on: it leaves the bus and comes back
+ *                    0.5 s later as 2dc8:310b (the pad)
  *   pad load heavy on|off  (r19-usb) the adapter's power turned on and held
  *                    down by what is on it (A_BUS_REQ set, no VBUS), until off
  *   pad exit hang drive|bluetooth  (r19-usb) at the exit that driver's stop
@@ -131,6 +135,24 @@
  *                    dongle gone silent
  *   pad reports silent on|off  (r19-usb) the controllers attached send nothing
  *                    (no report, no button) until off
+ *   pad hub power bus|self|unknown  (r19-usb) the power on the hub as TI's OS
+ *                    keeps it (usbpad_os_hub_power): a hub it reads as having no
+ *                    power of its own (each port 100 mA: a controller declaring
+ *                    more is not configured, offered at device level only, and
+ *                    the driver says it may need more power), one it reads as
+ *                    self-powered (500 mA a port), or an OS whose record is not
+ *                    known (the default)
+ *   pad hub ma WHAT N  (r19-usb) the mA WHAT declares: hub (its own, 100),
+ *                    pad (each controller, 500), sound (100), drive (200),
+ *                    dongle (the Bluetooth dongle, 100). The hub's ports for it:
+ *                    1 sound, 2 drive, 3 the first controller, 4 the dongle (or
+ *                    the second controller)
+ *   pad hub dropdev KIND|out  (r19-usb) a device of that kind on the hub's
+ *                    port 1 that the OS makes (an address, its device
+ *                    descriptor read, its configuration being read) and, 1.5 s
+ *                    later, drops without offering it to any driver (its
+ *                    set-up failed: the port connected, not enabled); out:
+ *                    pulled
  *   pad hub stale    (r19-usb) the hub's ports read as TI keeps them, the
  *                    hub's last answer until its explore reads them again: a
  *                    controller pulled from the hub leaves its port "p!"
@@ -142,6 +164,7 @@
  * usbpad_shutdown's polls, the shortest time between two of them and the
  * most polls in one second (of virtual time). */
 
+#include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <sys/stat.h>
@@ -151,6 +174,7 @@
 #include <string.h>
 #include "nspire_audio.h"
 #include "nspire_os.h"
+#include "nspire_latency.h"
 
 double host_hw_now(void);              /* virtual time, in seconds */
 const char *host_hw_out_dir(void);
@@ -259,6 +283,14 @@ static int wedged;
  * or before its changes were in). */
 #define SLEEP_S 1.4
 static int sleepy, awake_known = 1, bus_asleep, phy_asleep, stuck_dev;
+/* (r19-usb) "pad suspend sticky": the port's suspend bit as a CX II showed
+ * (492b4be): set by the OS's suspend (bus_asleep), it stays through the
+ * device's pull (PORTSC 0000008a), the transceiver's wake, power restarts
+ * and the OS's reset of every device after (each enabled and suspended,
+ * 0000088d, never offered: stuck_dev), until a port resume (PORTSC's force
+ * port resume, bit 6, set and then cleared) or the adapter out. */
+static int susp_sticky, port_susp, fpr_on, held_resumed;   /* held_resumed: the start's held device resumed */
+static int stuck_resumed;   /* a device stuck under the suspend bit, resumed: enabled, still never offered */
 static unsigned awake_bits, awake_puts, sleep_count, deaf_plugs, dead_plugs, phy_wakes;
 static double idle_since = -1;
 static uint32_t misc_other = 0x0du;   /* the register's other bits: a wake must leave them */
@@ -294,6 +326,20 @@ static int hub_deaf, deaf_kind = -1, hub_overcur, hub_stuckport, hub_explores, p
  * 131433-141764 and 253260-263650, each the first look the glue asked after
  * its own 8 s wait). port3_stale: that state on the controller's port. */
 static int hub_stale, port3_stale;
+/* (r19-usb) "pad hub power", "pad hub ma" (above); pad_refused: a controller
+ * kind (kinds[]) on a hub read as having no power of its own whose
+ * configuration the OS refused (on port 3, not configured), -1 none */
+static int hub_power = -1, pad_refused = -1;
+static double refused_judged_at = -1;   /* the driver's judge of it: USBPAD_OS_POWER_POLLS (~1.5 s) on */
+static int dropdev_kind = -1;           /* "pad hub dropdev KIND": its kinds[] index, -1 none */
+static double dropdev_at = -1;          /* when it came (the OS drops it 1.5 s on) */
+/* "pad hub dropdev": being set up for 1.5 s (no offer), then dropped (the port connected, not enabled) */
+static int dropdev_coming(void)
+{
+  return dropdev_kind >= 0 && host_hw_now() - dropdev_at < 1.5;
+}
+static unsigned ma_hub = 100, ma_pad = 500, ma_sound = 100, ma_drive = 200, ma_dongle = 100;
+int host_bt_dongle_present(void) __attribute__((weak));
 static int reports_onchange;
 /* (r19-usb, the CX II's night freeze) "pad exit hang drive|bluetooth": at
  * the exit, that driver's stop waits for something that never comes,
@@ -305,6 +351,13 @@ static int reports_onchange;
 static int exit_hang_drive, exit_hang_bt;
 /* (r19-usb) "pad load heavy on|off" (host_usb_reg_read) */
 static int load_heavy;
+/* (r19-usb) "pad in receiver": the 8BitDo receiver's idle identity on the
+ * port or the hub; "pad receiver on": its controller switched on: the
+ * receiver leaves the bus and RX_RELINK_S later is offered as 2dc8:310b
+ * (the pad, X-input). On a hub its port reads as the hub's port 3. */
+#define RX_RELINK_S 0.5
+static int rx_present;
+static double rx_relink_at = -1;
 void __real_usbms_platform_stop(void);
 void __wrap_usbms_platform_stop(void)
 {
@@ -353,10 +406,15 @@ static uint32_t irq_sleeps_seen;
 static void deliver_served(void);
 static void deliver_reports(void);
 static void probe_update(double now);
+static double hc_ms, hc_phase;   /* (r19-lat) "pad reports hc": below */
+static void hc_window(double t);
+void host_usbpad_hc_stat(void);
 void host_usbpad_irq_window(void)
 {
   irq_windows++;
-  if (reports_byirq)
+  if (hc_ms > 0)
+    hc_window(host_hw_now());
+  else if (reports_byirq)
     deliver_served();   /* the completions run in the interrupt itself */
 }
 static uint32_t pend_sleeps0;
@@ -455,6 +513,8 @@ static const struct { const char *name; uint8_t kind; uint16_t vid, pid; } kinds
   { "switchpro", USBPAD_KIND_SWITCHPRO, 0x057e, 0x2009 }, { "hid", USBPAD_KIND_HID, 0x0079, 0x0006 },
   { "drive", USBPAD_KIND_NONE, 0x0781, 0x5567 },   /* S9: a flash drive (class 8), not a pad */
   { "sound", USBPAD_KIND_NONE, 0x0d8c, 0x0014 },   /* hub: a USB sound adapter (class 1), not a pad */
+  /* (r19-usb) the 8BitDo receiver: its idle identity, and itself once its controller is on (X-input) */
+  { "receiver", USBPAD_KIND_NONE, 0x2dc8, 0x6013 }, { "8bitdo", USBPAD_KIND_XINPUT, 0x2dc8, 0x310b },
 };
 static const char *const kind_names[USBPAD_KIND_COUNT] =
   { "USB device", "USB gamepad", "Xbox 360", "Xbox One", "DualShock 4", "DualSense", "Switch Pro" };
@@ -477,6 +537,19 @@ static void ring_offer(uint16_t vid, uint16_t pid, int iface, uint8_t cls, uint8
   m->proto = proto;
   m->score = (int8_t)score;
   info.match_n++;
+}
+
+/* (r19-usb) the real driver's usbpad_os_idle_info, its table's one entry
+ * (nspire-usbpad usbpad_desc.c idle_ids) */
+int usbpad_os_idle_info(uint16_t vid, uint16_t pid, const char **name, const char **wait)
+{
+  int known = vid == 0x2dc8 && pid == 0x6013;
+
+  if (name)
+    *name = known ? "8BitDo receiver" : NULL;
+  if (wait)
+    *wait = known ? "switch its controller on (2.4 GHz mode)" : NULL;
+  return known;
 }
 
 static struct usbpad_state slots[USBPAD_PLAYERS], empty;
@@ -548,6 +621,9 @@ static void sleep_update(void)
     if (bus_asleep || phy_asleep || stuck_dev)
       pad_log("sleep: the adapter is out: the controller is set up anew");
     bus_asleep = phy_asleep = stuck_dev = 0;
+    if (port_susp)
+      pad_log("sleep: the adapter is out: the port's suspend bit goes with the controller's set-up");
+    port_susp = fpr_on = 0;
     idle_since = -1;
     return;
   }
@@ -566,6 +642,7 @@ static void sleep_update(void)
   if (host_hw_now() - idle_since >= SLEEP_S)
   {
     bus_asleep = phy_asleep = 1;
+    port_susp = susp_sticky;
     sleep_count++;
     idle_since = -1;
     pad_log("sleep: the OS suspended the bus, nothing active on it (%u)", sleep_count);
@@ -578,7 +655,7 @@ static void sleep_device_left(void)
 {
   if (bus_asleep)
     pad_log("sleep: the suspended device left: the transceiver stays asleep");
-  bus_asleep = 0;
+  bus_asleep = held_resumed = 0;
   stuck_dev = 0;
   idle_since = -1;
 }
@@ -734,6 +811,21 @@ static int offer(int i)
       bus_kind = i, bus_offered = 1;
     return 1;
   }
+  if (kinds[i].kind == USBPAD_KIND_NONE && !strcmp(kinds[i].name, "receiver"))
+  {
+    /* (r19-usb) as the driver answers it: never claimed (-7 at both levels) */
+    diag_matches += 2;
+    ring_offer(kinds[i].vid, kinds[i].pid, 0, 0, 0, 0, USBPAD_OS_NO_IDLE);
+    ring_offer(kinds[i].vid, kinds[i].pid, 1, 3, 0, 0, USBPAD_OS_NO_IDLE);
+    info.idle_offers++;
+    info.idle_vid = kinds[i].vid;
+    info.idle_pid = kinds[i].pid;
+    rx_present = 1;
+    if (!hub_in)
+      bus_kind = i, bus_offered = 1;
+    pad_log("receiver: idle (%04x:%04x), no controller linked", (unsigned)kinds[i].vid, (unsigned)kinds[i].pid);
+    return 1;
+  }
   if (kinds[i].kind == USBPAD_KIND_NONE)
   {
     drive_claimed = 1;
@@ -741,6 +833,19 @@ static int offer(int i)
     ring_offer(kinds[i].vid, kinds[i].pid, 1, 8, 6, 0x50, 0);   /* mass storage: not a controller */
     bus_kind = i;
     bus_offered = 1;
+    return 1;
+  }
+  if (hub_in && hub_power == 0 && ma_pad > 100)
+  {
+    /* (r19-usb) TI's usbd_set_config_index on a port of a hub it reads as
+     * having no power of its own (100 mA): the configuration refused, the
+     * device left on the port unconfigured, no interface offered; the
+     * driver's judge says it may need more power */
+    pad_refused = i;
+    diag_matches++;
+    ring_offer(kinds[i].vid, kinds[i].pid, 0, 0, 0, 0, 0);
+    refused_judged_at = host_hw_now() + 1.5;
+    pad_log("pad: its configuration refused by the OS (%u mA, the hub's port gives 100)", ma_pad);
     return 1;
   }
   memset(&slots[p], 0, sizeof(slots[p]));
@@ -837,11 +942,13 @@ static void set_bus_power(int on)
   }
   if (wedged)
     return;   /* the OS's USB has stopped: a power restart brings no offer either */
-  if (sleepy && phy_asleep && (bus_kind >= 0 || hub_in))
+  stuck_resumed = 0;
+  if (sleepy && (phy_asleep || port_susp) && (bus_kind >= 0 || hub_in))
   {
     stuck_dev = 1;
     dead_plugs++;
-    pad_log("sleep: powered anew on a sleeping transceiver: connected, never enabled (%u)", dead_plugs);
+    pad_log(port_susp ? "sleep: powered anew on a port still suspended: enabled, nothing gets through (%u)" :
+            "sleep: powered anew on a sleeping transceiver: connected, never enabled (%u)", dead_plugs);
     return;
   }
   stuck_dev = 0;
@@ -960,10 +1067,19 @@ uint32_t host_usb_reg_read(uint32_t addr)
     sleep_update();
     if (off == 0x40)
       return misc_other | (phy_asleep ? 0x100u : 0);
+    /* (r19-usb) the port's suspend bit left: a device on it enabled and
+     * suspended with the controller running, nothing on it 0000008a */
+    if (port_susp && !bus_asleep && host_end() && bus_power)
+    {
+      if (off == 0x30)
+        return (bus_kind >= 0 || hub_in ? 0x88du : 0x8au) | (fpr_on ? 0x40u : 0);
+      if (off == 0x10)
+        return 0x80031u;
+    }
     if (bus_asleep && dev)
     {
       if (off == 0x30)
-        return 0x88du;
+        return held_resumed ? 0x80du : 0x88du;   /* (resumed: not suspended, the controller still stopped) */
       if (off == 0x10)
         return 0x80000u;
     }
@@ -972,7 +1088,7 @@ uint32_t host_usb_reg_read(uint32_t addr)
       /* nothing on it: the suspend bit and the change bits left; a device:
        * connected, never enabled */
       if (off == 0x30)
-        return !dev ? (phy_asleep ? 0x8au : 0xau) : phy_asleep ? 0x889u : 0x809u;
+        return !dev ? (phy_asleep ? 0x8au : 0xau) : stuck_resumed ? 0x80du : phy_asleep ? 0x889u : 0x809u;
       if (off == 0x10)
         return 0x80031u;
     }
@@ -1039,12 +1155,30 @@ void host_usb_reg_write(uint32_t addr, uint32_t value)
     ci_portsc_pp = value & (1u << 12);
     set_bus_power(ci_portsc_pp != 0);
   }
+  else if (off == 0x30)
+  {
+    /* (r19-usb) force port resume: set, then cleared: the suspend bit goes */
+    if (value & 0x40u)
+      fpr_on = 1;
+    else if (fpr_on)
+    {
+      fpr_on = 0;
+      if (port_susp || bus_asleep)
+        pad_log("port: resumed: its suspend bit clear%s", stuck_dev || bus_asleep ?
+                "; the device on it is offered once the OS enumerates it anew (a power restart)" : "");
+      stuck_resumed = port_susp && stuck_dev;
+      port_susp = 0;
+      held_resumed = bus_asleep;
+    }
+    if (value & 0x2Au)
+      pad_log("port: a change bit written 1 (%08x): the OS's changes cleared", value);   /* must never happen */
+  }
   else if (off == 0x40)
   {
     if ((value & ~0x100u) != misc_other)
       pad_log("phy: the register's other bits were changed (%08x, were %08x)", value & ~0x100u, misc_other);   /* must never happen */
-    if (bus_asleep && (bus_kind >= 0 || hub_in) && !(value & 0x100u))
-      pad_log("phy: woken under a device the OS holds suspended");   /* must never happen */
+    if (bus_asleep && (bus_kind >= 0 || hub_in) && !(value & 0x100u) && !susp_sticky)
+      pad_log("phy: woken under a device the OS holds suspended");   /* must never happen (a resume's own: below) */
     if (phy_asleep && !(value & 0x100u))
     {
       phy_asleep = 0;
@@ -1056,6 +1190,8 @@ void host_usb_reg_write(uint32_t addr, uint32_t value)
       phy_asleep = 1;
   }
 }
+
+int host_link_in_step(void);   /* host_link.c */
 
 void host_usbpad_script(const char *line)
 {
@@ -1082,7 +1218,9 @@ void host_usbpad_script(const char *line)
     f = fopen(mine, "w");
     if (f)
       fclose(f);
-    for (tries = 0; tries < 20000 && stat(theirs, &st); tries++)
+    /* With the two clocks in step (host_link.c) neither runs ahead of the other in virtual time, and a wait here in
+     * wall time would hold up the other's looks at this side's clock: no wait then. */
+    for (tries = 0; !host_link_in_step() && tries < 20000 && stat(theirs, &st); tries++)
       usleep(1000);
     pad_log("pad sync %d%s", n, tries == 20000 ? " (the other side never came)" : "");
     return;
@@ -1099,15 +1237,18 @@ void host_usbpad_script(const char *line)
     awake_known = strcmp(arg, "unknown") != 0;
     pad_log("awake %s", arg);
   }
+  else if (!strcmp(what, "suspend") && !strcmp(arg, "sticky"))
+    susp_sticky = 1;
   else if (!strcmp(what, "asleep"))
   {
     /* suspended now, with what is on the bus */
     sleepy = 1;
     bus_asleep = phy_asleep = 1;
+    port_susp = susp_sticky;
     sleep_count++;
     pad_log("sleep: the bus is suspended (it was before gpSP's changes were in)");
   }
-  else if (!strcmp(what, "in") && sleepy && !wedged && (bus_asleep || phy_asleep || stuck_dev))
+  else if (!strcmp(what, "in") && sleepy && !wedged && (bus_asleep || phy_asleep || stuck_dev || port_susp))
   {
     /* into a suspended hub: not seen; onto a sleeping transceiver:
      * connected, never enabled. On the bus all the same: what restarts
@@ -1139,11 +1280,29 @@ void host_usbpad_script(const char *line)
       reports_byirq = reports_nowindows = 1;
     else if (!strcmp(arg, "silent"))
       reports_silent = strcmp(arg2, "off") != 0;
+    else if (!strcmp(arg, "hc"))
+    {
+      /* (r19-lat) "pad reports hc MS [PHASE]" (above) */
+      double ms = 4, phase = 0;
+      sscanf(line, "%*s %*s %lf %lf", &ms, &phase);
+      hc_ms = (ms > 0 ? ms : 4) / 1000.0;
+      hc_phase = phase / 1000.0;
+    }
   }
   else if (!strcmp(what, "hub") && !strcmp(arg, "deaf"))
     hub_deaf = 1;
   else if (!strcmp(what, "hub") && !strcmp(arg, "stale"))
     hub_stale = 1;
+  else if (!strcmp(what, "receiver") && !strcmp(arg, "on"))
+  {
+    pad_log("receiver: its controller switched on: the receiver leaves the bus");
+    rx_present = 0;
+    if (!hub_in && bus_kind == (int)kind_index("receiver"))
+      bus_kind = -1, bus_offered = 0;   /* (the port's lines: nothing, then the pad) */
+    if (hub_in && hub_offered && hub_stale)
+      port3_stale = 1;
+    rx_relink_at = host_hw_now() + RX_RELINK_S;
+  }
   else if (!strcmp(what, "load") && !strcmp(arg, "heavy"))
     load_heavy = strcmp(arg2, "off") != 0;
   else if (!strcmp(what, "exit") && !strcmp(arg, "hang"))
@@ -1402,8 +1561,43 @@ void host_usbpad_script(const char *line)
     /* "out": the hub and the OTG adapter it is in come out of the
      * calculator; "unplug" (2026-11-17): the hub comes out of the adapter,
      * which stays in (the port's end is still the host's) */
+    if (!strcmp(arg, "power"))
+    {
+      hub_power = !strcmp(arg2, "bus") ? 0 : !strcmp(arg2, "self") ? 1 : -1;
+      pad_log("hub power %s", arg2);
+      return;
+    }
+    if (!strcmp(arg, "dropdev"))
+    {
+      dropdev_kind = strcmp(arg2, "out") ? (int)kind_index(arg2) : -1;
+      dropdev_at = host_hw_now();
+      pad_log("hub dropdev %s", arg2);
+      return;
+    }
+    if (!strcmp(arg, "ma"))
+    {
+      unsigned v = 0;
+      if (sscanf(line, "%*s %*s %*s %u", &v) != 1)
+      {
+        fprintf(stderr, "gpsp-host: pad hub ma hub|pad|sound|drive|dongle N\n");
+        exit(2);
+      }
+      if (!strcmp(arg2, "hub"))
+        ma_hub = v;
+      else if (!strcmp(arg2, "pad"))
+        ma_pad = v;
+      else if (!strcmp(arg2, "sound"))
+        ma_sound = v;
+      else if (!strcmp(arg2, "drive"))
+        ma_drive = v;
+      else
+        ma_dongle = v;
+      pad_log("hub ma %s %u", arg2, v);
+      return;
+    }
     if (!strcmp(arg, "out") || !strcmp(arg, "unplug"))
     {
+      pad_refused = -1;
       for (p = 0; p < USBPAD_PLAYERS; p++)
         if (slots[p].connected)
         {
@@ -1478,6 +1672,11 @@ void host_usbpad_script(const char *line)
       host_usbpad_port = 0;
       port_by_pad = 0;
     }
+  }
+  else if (!strcmp(what, "out") && pad_refused >= 0 && !usbpad_count())
+  {
+    pad_refused = -1;   /* (r19-usb) the controller the OS left unconfigured */
+    pad_log("pad: the unconfigured controller out");
   }
   else if (!strcmp(what, "out"))
   {
@@ -1589,6 +1788,7 @@ void host_usbpad_script(const char *line)
   }
   else if (!strcmp(what, "stat"))
   {
+    host_usbpad_hc_stat();
     /* S8: the cost counters so far, for the tests to difference: a line
      * "pad stat: t=SECONDS sleeps=N samples=N plugged_reads=N bits_reads=N". */
     pad_log("stat: t=%.3f sleeps=%u samples=%u plugged_reads=%ld bits_reads=%ld sound_completions=%u", host_hw_now(),
@@ -1663,8 +1863,142 @@ int usbpad_diag(char *buf, unsigned size)
                   info.first_len ? "first_report=8:0000000000000000\n" : "");
 }
 
+/* (r19-lat) "pad reports hc MS [PHASE]": a controller's interrupt IN endpoint
+ * as the OS's host controller serves it: one repeating transfer on the pipe,
+ * queued again in its own completion; the controller answers it at its next
+ * interval's slot (every MS ms on the bus from PHASE ms: bInterval) with its
+ * state then (the report stamped then: host_latency.c); the completion runs
+ * only where the USB interrupt is taken (an interrupt window: at once; an OS
+ * sleep: all through it), and puts the report in the driver's ring (the last
+ * two kept, the reports' count up); usbpad_poll publishes the newest. */
+uint32_t host_latency_send(int src, double stamp);
+void host_latency_visible(int src, uint32_t seq);
+static struct
+{
+  int armed, fetched, ring_n;
+  double armed_at, stamp;
+  uint32_t buttons, seq, ring_buttons, ring_seq;
+} hc[USBPAD_PLAYERS];
+static uint32_t hc_windows_brought, hc_drops;
+
+/* (r19-lat) "pad stat"'s line for the hc model */
+void host_usbpad_hc_stat(void);
+void host_usbpad_hc_stat(void)
+{
+  if (hc_ms > 0)
+    pad_log("hc: %lu reports brought by interrupt windows, %lu dropped by the ring (more than two between polls)",
+            (unsigned long)hc_windows_brought, (unsigned long)hc_drops);
+}
+
+static double hc_slot_after(double t)
+{
+  /* (the first slot after t: t on a slot itself, give or take the rounding, is that slot's) */
+  return hc_phase + (floor((t - hc_phase) / hc_ms + 1e-6) + 1) * hc_ms;
+}
+
+static int hc_live(int i)
+{
+  return running && !hub_dead && slots[i].connected && !reports_silent;
+}
+
+/* the transfers the controllers answered by t (the interrupts masked: they wait for their completion) */
+static void hc_fetch(double t)
+{
+  int i;
+
+  for (i = 0; i < USBPAD_PLAYERS; i++)
+  {
+    if (!hc_live(i))
+    {
+      hc[i].armed = hc[i].fetched = hc[i].ring_n = 0;
+      continue;
+    }
+    if (!hc[i].armed)
+    {
+      hc[i].armed = 1;   /* (the pipe opened at its attach: armed from the first look) */
+      hc[i].armed_at = t;
+    }
+    if (!hc[i].fetched && hc_slot_after(hc[i].armed_at) <= t)
+    {
+      hc[i].fetched = 1;
+      hc[i].stamp = hc_slot_after(hc[i].armed_at);
+      hc[i].buttons = host_hw_pad_keys() & ((1u << USBPAD_NBUTTONS) - 1);
+      hc[i].seq = host_latency_send(NSPIRE_LAT_USB, hc[i].stamp);
+    }
+  }
+}
+
+/* the completion of a fetched transfer at t: the report into the ring, the transfer queued again */
+static int hc_complete(int i, double t)
+{
+  if (!hc[i].fetched)
+    return 0;
+  hc[i].fetched = 0;
+  hc[i].ring_buttons = hc[i].buttons;
+  hc[i].ring_seq = hc[i].seq;
+  hc[i].ring_n++;
+  hc[i].armed_at = t;
+  info.reports++;
+  return 1;
+}
+
+static void hc_window(double t)
+{
+  int i;
+
+  hc_fetch(t);
+  for (i = 0; i < USBPAD_PLAYERS; i++)
+    hc_windows_brought += (uint32_t)hc_complete(i, t);
+}
+
+/* an OS sleep from..to: each answer completes as it comes (queued again at once) */
+void host_usbpad_irq_span(double from, double to)
+{
+  int i;
+
+  if (hc_ms <= 0)
+    return;
+  hc_fetch(from);
+  for (i = 0; i < USBPAD_PLAYERS; i++)
+  {
+    unsigned guard = 0;
+    (void)hc_complete(i, from);
+    while (hc_live(i) && hc_slot_after(hc[i].armed_at) <= to && guard++ < 10000)
+    {
+      hc_fetch(hc_slot_after(hc[i].armed_at));
+      (void)hc_complete(i, hc[i].stamp);
+    }
+  }
+}
+
+/* usbpad_poll: the ring's newest published (what the glue's read takes) */
+static void hc_publish(double t)
+{
+  int i;
+
+  hc_fetch(t);
+  for (i = 0; i < USBPAD_PLAYERS; i++)
+    if (hc[i].ring_n && slots[i].connected)
+    {
+      if (hc[i].ring_n > 2)
+        hc_drops += (uint32_t)hc[i].ring_n - 2;   /* (the driver's ring keeps two) */
+      slots[i].buttons = hc[i].ring_buttons;
+      slots[i].reports += hc[i].ring_n;
+      host_latency_visible(NSPIRE_LAT_USB, hc[i].ring_seq);
+      hc[i].ring_n = 0;
+    }
+}
+
 int nspire_hub_recovering(void) __attribute__((weak));
 static int hubrec_seen = -1;
+
+#if USBPAD_API_LEVEL >= 8
+void usbpad_poll_input(void)
+{
+  if (running && hc_ms > 0)
+    hc_publish(host_hw_now());
+}
+#endif
 
 int usbpad_poll(void)
 {
@@ -1737,6 +2071,18 @@ int usbpad_poll(void)
       offer(k);
     }
   }
+  if (refused_judged_at >= 0 && now >= refused_judged_at)
+  {
+    refused_judged_at = -1;
+    if (pad_refused >= 0)
+      post(USBPAD_EV_NEEDS_POWER, -1, kinds[pad_refused].kind, kinds[pad_refused].vid, kinds[pad_refused].pid);
+  }
+  if (rx_relink_at >= 0 && now >= rx_relink_at)
+  {
+    rx_relink_at = -1;
+    pad_log("receiver: back on the bus as 2dc8:310b, its controller linked");
+    offer((int)kind_index("8bitdo"));
+  }
   if (offer_at >= 0 && now >= offer_at)
   {
     offer_at = -1;
@@ -1769,7 +2115,9 @@ int usbpad_poll(void)
   if (++sec_polls > max_sec_polls)
     max_sec_polls = sec_polls;
   (void)i;
-  if (reports_byirq)
+  if (hc_ms > 0)
+    hc_publish(now);
+  else if (reports_byirq)
     deliver_served();   /* (only what an interrupt taken since brought) */
   else
     deliver_reports();
@@ -1832,8 +2180,10 @@ int usbpad_os_hub_read(struct usbpad_os_hub *out)
     out->port[0] = 0x63;   /* connected, enabled, powered, a device */
   else
     out->port[0] = 0x20;
+  if (dropdev_kind >= 0)
+    out->port[0] = dropdev_coming() ? 0x63 : 0x21;   /* (r19-usb) being set up; dropped: connected, no device */
   out->port[1] = drive_claimed ? 0x63 : 0x20;
-  out->port[2] = slots_in() ? 0x63 : port3_stale ? 0xA0 : 0x20;
+  out->port[2] = slots_in() || rx_present ? 0x63 : port3_stale ? 0xA0 : 0x20;
   out->port[3] = 0x20;
   if (hub_stuckport || port4_seen || pend_kind >= 0)
     out->port[3] |= 0x01;  /* connected, the OS has made no device of it yet */
@@ -1841,6 +2191,81 @@ int usbpad_os_hub_read(struct usbpad_os_hub *out)
     out->port[3] |= 0x08;
   return 1;
 }
+
+/* (r19-usb) The real driver's usbpad_os_hub_power: the hub as "pad hub power"
+ * says the OS reads it, its devices' declared mA ("pad hub ma"), each counted
+ * on its port (1 sound, 2 drive, 3 the first controller, 4 the dongle or the
+ * second controller). */
+#ifdef USBPAD_OS_HAS_HUB_POWER
+static void hubpow_port(struct usbpad_os_hubpow *h, int port, uint16_t vid, uint16_t pid, unsigned ma, int configured)
+{
+  struct usbpad_os_hubpow_port *q = &h->port[port - 1];
+
+  q->state = USBPAD_OS_PW_KNOWN;
+  q->vid = vid;
+  q->pid = pid;
+  q->ma = (uint16_t)ma;
+  q->attr = 0x80;
+  q->configured = (uint8_t)configured;
+  q->status = 0x0103;   /* connected, enabled, powered */
+  q->address = (uint8_t)(port + 1);
+  q->dd_read = 18;
+  q->cfg_read = 2;
+}
+
+
+int usbpad_os_hub_power(struct usbpad_os_hubpow *out)
+{
+  unsigned i;
+
+  memset(out, 0, sizeof(*out));
+  if (hub_power < 0 || !explore_known)
+    return -1;
+  if (!hub_in || !hub_offered)
+    return 0;
+  out->vid = 0x214b;
+  out->pid = 0x7260;
+  out->nports = 4;
+  out->self_powered = (uint8_t)hub_power;
+  out->cfg_known = 1;
+  out->cfg_attr = 0xe0;
+  out->cfg_ma = (uint16_t)ma_hub;
+  out->desc_known = 1;
+  out->characteristics = 0x0009;   /* each port switched, each port's over-current */
+  out->contr_ma = 100;
+  for (i = 0; i < 4; i++)
+  {
+    out->port[i].budget_ma = hub_power ? 500 : 100;
+    out->port[i].status = 0x0100;   /* powered */
+  }
+  if (dropdev_kind >= 0 && dropdev_coming())
+  {
+    struct usbpad_os_hubpow_port *q = &out->port[0];
+    q->state = USBPAD_OS_PW_COMING;
+    q->status = 0x0103;
+    q->address = 7;
+    q->dd_read = 18;
+    q->vid = kinds[dropdev_kind].vid;
+    q->pid = kinds[dropdev_kind].pid;
+    q->cfg_read = 1;
+  }
+  else if (dropdev_kind >= 0)
+    out->port[0].status = 0x0101;   /* connected, not enabled: the OS disabled it */
+  if (sound_claimed)
+    hubpow_port(out, 1, 0x0d8c, 0x0014, ma_sound, 1);
+  if (drive_claimed)
+    hubpow_port(out, 2, 0x0781, 0x5567, ma_drive, 1);
+  if (slots[0].connected)
+    hubpow_port(out, 3, slots[0].vid, slots[0].pid, ma_pad, 1);
+  else if (pad_refused >= 0)
+    hubpow_port(out, 3, kinds[pad_refused].vid, kinds[pad_refused].pid, ma_pad, 0);
+  if (host_bt_dongle_present && host_bt_dongle_present())
+    hubpow_port(out, 4, 0x2357, 0x0604, ma_dongle, 1);
+  else if (slots[1].connected)
+    hubpow_port(out, 4, slots[1].vid, slots[1].pid, ma_pad, 1);
+  return 1;
+}
+#endif
 
 /* (2026-11-18) The real driver's usbpad_os_hub_probe_start / _poll, as TI's
  * stack runs the request: on the hub's default pipe, behind the OS's own
@@ -1970,7 +2395,7 @@ static void deliver_served(void)
 
 const struct usbpad_os_info *usbpad_os_info(void)
 {
-  if (reports_byirq)
+  if (reports_byirq && hc_ms <= 0)
     deliver_served();   /* (an OS sleep since: its interrupts brought them) */
   info.matches = (uint32_t)diag_matches;
   info.attaches = (uint32_t)diag_attaches;
@@ -2080,6 +2505,10 @@ void usbpad_os_get_config(struct usbpad_os_config *cfg)
 
 void usbpad_os_set_config(const struct usbpad_os_config *cfg)
 {
+#ifdef USBPAD_OS_HAS_IN_FIRST
+  if (cfg->in_first != os_config.in_first)
+    pad_log("config: in_first=%u", cfg->in_first);   /* (r19-usb: an X-input pad's IN pipe first, a CX) */
+#endif
   os_config = *cfg;
 }
 

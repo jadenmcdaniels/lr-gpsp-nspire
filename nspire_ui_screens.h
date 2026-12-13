@@ -156,26 +156,6 @@ struct ui_saves_view
 
 void ui_saves_draw(const struct ui_saves_view *v);
 
-/* ---- The speed test's results ---- */
-
-struct ui_speed_part
-{
-  const char *name;
-  int fast_forward;
-  /* tenths: frames a second, and ms a frame */
-  unsigned game_fps, drawn_fps, cpu_ms, gfx_ms, out_ms;
-};
-
-struct ui_speed_view
-{
-  unsigned mhz;
-  int stopped;
-  struct ui_speed_part parts[4];
-  int count;
-};
-
-void ui_speed_draw(const struct ui_speed_view *v);
-
 /* ---- A question or a message over the screen behind it ---- */
 
 struct ui_dialog_view
@@ -231,6 +211,10 @@ struct ui_row
 #define UI_TILE_PITCH 45    /* a row of tiles: a tile 29 high (UI_TILE_BLOCK), 16 between */
 #define UI_TILE_BLOCK 29    /* a tile: its words, the picked one's plate */
 #define UI_TILE_ROWS 4      /* on the screen at once: UI_TOP to row 216 */
+/* (2026-12-12) A settings page of three rows (Settings with no
+ * game: nine tiles) spreads them over the four rows' room, UI_TOP to row 216: taller tiles, 12 between. */
+#define UI_TILE_PITCH_FILL 64
+#define UI_TILE_BLOCK_FILL 52
 #define UI_TILES_MAX UI_MAX_ROWS
 /* The most columns (3, 2, or 1: only a row of its own) a tile with this name and value fits whole; editable: the
  * value is changed in place (its chevrons beside it). */

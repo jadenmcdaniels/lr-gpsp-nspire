@@ -4,12 +4,21 @@ To use, transfer the latest 2.0 release on a calculator with ndless installed an
 
 Standalone [libretro gpsp](https://github.com/libretro/gpsp) for TI-Nspire calculators (CX, CX CAS, CX II, etc.).
 
-**Version 2.0 beta.** It is a beta: tested on the PC and on a CX CAS and a CX II, not in every combination of
+**Version 2.0 beta 3.** It is a beta: tested on the PC and on a CX CAS and a CX II, not in every combination of
 devices; Bluetooth with a USB hub is the least proven part. [CHANGES.md](CHANGES.md) lists what it does
 (and where a Realtek Bluetooth dongle's firmware files go); `docs/ui/r19.txt` describes the menus as they
 are now (some sections below describe earlier builds' menus, which r19 replaced).
 
 The GUI and host code come from legacy gpSP; the emulation core is libretro-gpsp, without a libretro frontend.
+
+## Wired controllers and sound
+
+- A wired controller has to be plugged **straight into the OTG adapter**, not into a USB hub. On a hub with no
+  power of its own, the calculator's port can't power the hub and a controller (most controllers charge their
+  battery from it): the controller connects, then drops a few seconds later.
+- That leaves no port for a USB sound adapter, so **for sound and a controller at the same time, use a
+  Bluetooth controller**: put the Bluetooth dongle and the USB sound adapter on the hub (or use Bluetooth
+  headphones).
 
 
 

@@ -38,6 +38,9 @@ int nspire_usbaudio_owns_usb(void);
 /* The game's sound is going to the adapter (not paused, muted or off):
  * automatic frameskip stands in for frameskip off meanwhile. */
 int nspire_usbaudio_playing(void);
+/* (2026-12-03) A sound adapter is in and the game's sound plays through it now (not in the menus, nor paused or
+ * muted): a file write's 100-290 ms stall of the USB callbacks would be heard (R11t). The logs wait only then. */
+int nspire_usbaudio_audible(void);
 /* bt10: a USB sound adapter streams (it plays the game's sound in a game unless Output is Bluetooth) */
 int nspire_usbaudio_streaming(void);
 /* The adapter streams and the sound's own OS sleeps give the OS's task its

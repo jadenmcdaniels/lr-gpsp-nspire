@@ -14,16 +14,19 @@
 # and in the order listed; 1: one after another, stopping at the first that
 # fails.
 set -e
-cd "$(dirname "$0")"
-GBA_TESTS=${GBA_TESTS:?set GBA_TESTS to a copy of github.com/jsmolka/gba-tests}
+cd "$(dirname "$0")" && cd "$(pwd -P)"   # (the real path: gpsp-host names its folders by it)
+GBA_TESTS=${GBA_TESTS:-}
 JOBS=${GPSP_TEST_JOBS:-$(($(nproc) / 2))}
 [ "$JOBS" -ge 1 ] 2>/dev/null || JOBS=1
+# (tests/gate.sh's pool of job slots, when there is one: make takes its jobs from it)
+MAKEJ=-j$JOBS
+[ -z "${GPSP_JOBSERVER:-}" ] || MAKEJ=
 if [ -n "$SAN" ]; then
     export GPSP_TEST_BUILD=build-san
-    make -s -j"$JOBS" SAN=1
+    make -s $MAKEJ SAN=1
 else
     export GPSP_TEST_BUILD=build
-    make -s -j"$JOBS"
+    make -s $MAKEJ
 fi
 # suite COMMAND...: a test below. One at a time: run now; else run by par.py
 # at the end, beside the others (a word a tab, a command a line).
@@ -40,12 +43,16 @@ suite() {
 WORK=$GPSP_TEST_BUILD/work
 rm -rf "$WORK"
 mkdir -p "$WORK"
-cp "$GBA_TESTS/arm/arm.gba" "$WORK/arm.gba.tns"
-cp "$GBA_TESTS/save/sram.gba" "$WORK/sram.gba.tns"
+# (without them, what needs them is skipped and said so)
+NO_ROMS=
+[ -f "$GBA_TESTS/arm/arm.gba" ] && [ -f "$GBA_TESTS/save/sram.gba" ] ||
+    NO_ROMS="no $GBA_TESTS/arm/arm.gba and save/sram.gba: set GBA_TESTS to a checkout of github.com/jsmolka/gba-tests"
+[ -n "$NO_ROMS" ] || cp "$GBA_TESTS/arm/arm.gba" "$WORK/arm.gba.tns"
+[ -n "$NO_ROMS" ] || cp "$GBA_TESTS/save/sram.gba" "$WORK/sram.gba.tns"
 
 # An 8 MB ROM: the ARM test, then text-like, random and padding bytes, with
 # an odd size so the last page is partly past the end.
-python3 -I - "$WORK" <<'EOF'
+[ -n "$NO_ROMS" ] || python3 -I - "$WORK" <<'EOF'
 import random, sys
 random.seed(7)
 work = sys.argv[1]
@@ -56,12 +63,12 @@ rom += random.randbytes(2 * 1024 * 1024)
 rom += b"\xff" * (8 * 1024 * 1024 - len(rom) - 1000)
 open(work + "/big.gba.tns", "wb").write(rom)
 EOF
-python3 -I ../../tools/gbz.py pack -o "$WORK" "$WORK/arm.gba.tns" "$WORK/big.gba.tns" > /dev/null
+[ -n "$NO_ROMS" ] || python3 -I ../../tools/gbz.py pack -o "$WORK" "$WORK/arm.gba.tns" "$WORK/big.gba.tns" > /dev/null
 
 # Zipped ROMs as zip tools write them (nspire_zip.c): deflated with a text
 # file before the ROM in a folder, stored, a .agb, a ROM-less zip whose only
 # big file is a .bin (refused: ZIP-4), with no ROM at all, damaged, and the 8 MB one.
-python3 -I - "$WORK" <<'EOF'
+[ -n "$NO_ROMS" ] || python3 -I - "$WORK" <<'EOF'
 import sys, zipfile
 work = sys.argv[1]
 arm = open(work + "/arm.gba.tns", "rb").read()
@@ -83,7 +90,11 @@ data[i] ^= 0xFF
 open(work + "/bad.zip.tns", "wb").write(bytes(data))
 EOF
 # (both in $WORK: one after the other)
-suite sh -ec "./$GPSP_TEST_BUILD/core_tests '$WORK'; ./$GPSP_TEST_BUILD/frontend_tests '$WORK'"
+if [ -n "$NO_ROMS" ]; then
+    suite echo "core_tests, frontend_tests: skipped ($NO_ROMS)"
+else
+    suite sh -ec "./$GPSP_TEST_BUILD/core_tests '$WORK'; ./$GPSP_TEST_BUILD/frontend_tests '$WORK'"
+fi
 suite ./$GPSP_TEST_BUILD/os_tests
 suite ./$GPSP_TEST_BUILD/memmap_tests
 suite ./$GPSP_TEST_BUILD/file_replace_tests
@@ -96,7 +107,7 @@ else
 fi
 suite python3 -I host_tests.py
 # the quit's save with states_serve_os 0, from the menu too
-suite sh serve_os_test.sh
+if [ -n "$NO_ROMS" ]; then suite echo "serve_os_test: skipped ($NO_ROMS)"; else suite sh serve_os_test.sh; fi
 suite python3 -I pad_tests.py
 suite python3 -I seamless_tests.py
 suite python3 -I diag_tests.py
@@ -107,6 +118,15 @@ suite python3 -I hub_tests.py
 # Bluetooth (bt_tests.py; host_bt.c's "bt ..." lines): no dongle costs
 # nothing, the pads' slots, the sound's routing, the page, the settings, the exit.
 suite python3 -I bt_tests.py
+# what tests/mutants.py found no suite catching (hole_tests.py: each test names its mutation)
+suite python3 -I hole_tests.py
+# r19-quiet: no storage call while the USB tree is busy (a hub port in transition, a dongle's bring-up, a try
+# in flight); what waited written after; a save state waiting; the busy time's marker and the next start's word.
+suite python3 -I quiet_tests.py
+# r19-lat: the controllers' input latency (latency_tests.py; host_latency.c's
+# out/latency.txt): each report from its stamp to the read that had it, the
+# paths as they were (GPSP_HOST_LATENCY=before) and as built; the sound alone.
+suite python3 -I latency_tests.py
 # R10b: the pad glue with the real nspire-usbpad on its fake TI USB stack
 # (tests/padsim; skipped without the driver's tests/os_fake).
 if [ -n "$SAN" ]; then

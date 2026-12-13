@@ -44,8 +44,33 @@ Switch Pro Controller: hold the sync button on its top; a DualShock 4:
 Share and PS; an Xbox Wireless Controller (Bluetooth LE: the Series pads,
 the One S and Elite 2 with their 2021 firmware): turn it on with the Xbox
 button, then hold the pair button on its top (by the USB port) until the
-Xbox button flashes fast. A paired controller turned on later connects by
-itself (an LE one when it advertises: gpSP waits for it at a low duty).
+Xbox button flashes fast; an 8BitDo Ultimate 2 Wireless (Bluetooth LE):
+its switch on BT, press Home, then hold its pair button about 3 s until
+the light flashes fast. Keep the Bluetooth page open while it flashes (the
+page searches on); its line comes as CONTROLLER, by its name. A paired
+controller turned on later connects by itself (an LE one when it
+advertises: gpSP waits for it at a low duty). An Xbox pad remembers one
+Bluetooth host: paired with another since, it no longer has gpSP's key,
+and coming back by itself it is let go (not waited for until asked).
+Choose it on the page with the pad in pairing mode: it is paired again.
+When other devices appear or their signal changes, the selection follows the
+controller you picked. Keep it in pairing mode until its row says Connected.
+On the TP-Link UB500 (2357:0604), press Enter once. If gpSP is still
+searching, it lets the current inquiry finish before connecting. This can
+add about ten seconds.
+The 8BitDo Ultimate 2 Wireless can take longer while gpSP reads its controls.
+The same for headphones that lost gpSP's key: their stored key is dropped
+and they are paired afresh (a legacy PIN: 0000, then 1234). A search that
+can't start yet waits and starts by itself; the band says what it waits
+for ("Search waits for the connect."). A connect that fails says why in one
+line: didn't answer (is it in pairing mode?), refused the pairing, radio
+busy, didn't finish connecting, dropped the link. One device is one line
+(a pad heard by Classic and LE, or under two addresses). gpsp_bt.txt.tns
+ends with the player's last 40 connects and pairings, each with every step
+it reached and its time.
+If gpSP resets before you can quit, its last Bluetooth log checkpoint
+includes the two most recent attempts recorded at that time. The next
+launch keeps that checkpoint as gpsp_bt_froze.txt.tns.
 Bluetooth LE controllers work as the Classic ones (the same slots, toasts,
 numbers, Settings > Keys; the Xbox pad's A is A and it is named "Xbox One"
 as on USB). An LE device that is not a controller is not paired with:
@@ -54,6 +79,23 @@ dongle, its LE controllers' lines say "This dongle can't connect LE
 controllers." and everything else goes on as before.
 The last headphones used connect when Bluetooth comes on (tried four times
 in a minute; a failed try says nothing).
+
+A hub with no power of its own (as the calculator's OS reads it) whose
+devices declare more current than such a hub may pass on by the USB rules
+(a device above 100 mA, or the hub's own and its devices' sum above
+500 mA; what the calculator's port itself gives is not known): the toast
+"Hub needs its own power, or fewer devices" once, Settings > Controller
+says "Too much on this hub for the calculator's port: use a hub with its
+own power, or fewer devices.", and Bluetooth's radio only listens until a
+device leaves: no automatic reconnect, no search the page starts by itself
+(its band: "Too much on the hub: Bluetooth only listens."). A controller
+or headphones you choose with enter still connect, and enter on Search
+still searches. Nothing is refused or switched off. On a hub the OS reads
+as self-powered, nothing is said (the OS then lets each port give 500 mA).
+A hub that leaves the calculator's port by itself (the adapter staying
+in) counts as having no power of its own from then on, whatever it says.
+The pad log (gpsp_pad.txt.tns) has the hub's reading and, when it is too
+much, the sum and each device's figure ("hub power:" lines).
 
 Controllers
 -----------
@@ -140,7 +182,9 @@ sound's routing (Output exclusive), the page, the settings, the exit (its
 order, a stop that spends time, a polite part, a stopped timer, the
 restart's path with gpsp_bt.txt.tns), an assert under a guard and the fatal
 hook, the poll in the frames' OS time, the headphones' delay and the rate
-in gpsp_bt.txt.tns; tests/audio/sink_test.c: Output on the USB adapter's
+in gpsp_bt.txt.tns, a hub with no power of its own asked for too much (the
+radio listening only, the player's connect going ahead; a self-powered hub,
+devices of 100 mA, the heavy device leaving); tests/audio/sink_test.c: Output on the USB adapter's
 side, its re-syncs to the headphones, its idle; tests/audio/pace_test.c
 --case idle: what the idle adapter saves. tests/host/ui_wired.sh OUT bluetooth: the
 page's screens. tests/bt/btbench.py: what Bluetooth costs a frame on the

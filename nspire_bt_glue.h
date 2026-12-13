@@ -52,6 +52,16 @@ void nspire_bt_glue_atexit(void);
 /* The key store's file written now if it changed: quit() calls it before
  * its USB shutdowns (the stop writes no file). */
 void nspire_bt_glue_flush(void);
+/* (r19-bt) 1: the dongle is held after a hub lost power twice in a minute (the page says so); release: the
+ * player asked (the switch) */
+int nspire_bt_glue_hub_held(void);
+/* A hub came onto the port or left it by itself (from the pad glue): the next poll runs even if Bluetooth
+ * had nothing to do. */
+void nspire_bt_glue_hub_news(void);
+void nspire_bt_glue_hub_release(void);
+/* (r19-usb) 1: more asked of the hub than it can pass on (nspire_usbhub_over_budget): the radio only listens
+ * (no automatic reconnect, no search the page starts by itself; the player's connect and search go ahead) */
+int nspire_bt_glue_power_quiet(void);
 
 /* Nothing to do (no dongle, nothing pending): what every per-frame call
  * site tests first, two words read and one compare, no call. nspire_bt_wake
@@ -70,6 +80,16 @@ extern unsigned nspire_bt_live;
  * bits, both slots ORed, each pad's face buttons in its layout as the USB
  * pads': the pad settings file). */
 uint32_t nspire_bt_glue_poll(int in_game);
+/* (2026-12-11) The late latch's (nspire_input_vblank, inside the frame's emulation; unless NSPIRE_BT_IDLE()):
+ * the pads' reports that came since, as the frame read's read-ahead takes them; the pads' buttons. */
+/* (2026-12-12) The button that wakes a paired controller, by its name: "PS button", "Xbox button", "Home button", or
+ * "center button (logo or Home)" for one not known. */
+const char *nspire_bt_center_button(const char *name);
+uint32_t nspire_bt_glue_latch(void);
+/* (2026-12-12) The frame's wait, about once a ms (nspire_input_wait_look): the dongle's port read as the latch reads
+ * it; and a slot's pad: connected, its reports decoded so far and its buttons (the latency meter). */
+void nspire_bt_glue_wait_look(void);
+int nspire_bt_glue_peek(int slot, uint32_t *reports, uint32_t *buttons);
 /* Each game frame unless NSPIRE_BT_IDLE(), with its hotkeys: the toasts (connected, disconnected,
  * headphones, dongle) over the game, one a second at most; gpSP's own
  * message after a hotkey keeps its 2 s first. */

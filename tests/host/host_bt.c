@@ -6,9 +6,10 @@
  * the sound's routing (nspire_audio.c) and the exit.
  *
  * Script lines (host_hw.c passes "bt ..." here):
- *   bt dongle in|out       the dongle plugged in (Bluetooth on: ON after 0.3 s)
+ *   bt dongle in|out [S]   the dongle plugged in (Bluetooth on: ON after 0.3 s, or S s)
  *                          or pulled out (pads and headphones gone: FAILED
  *                          event "dongle unplugged", NO_DONGLE)
+ *   bt dongle lossprobe    lose the port during a frame key read, before the normal BT poll
  *   bt firmware missing    the dongle's firmware file isn't there (the port's
  *                          problem; Bluetooth still comes on, on ROM code)
  *   bt fail                the dongle gave up (the port's FAILED)
@@ -45,6 +46,8 @@
  *                          r19-bt: TYPE may be what it says it is (its kind):
  *                          speaker, phone, computer, tv, keyboard, mouse (not
  *                          a controller or headphones)
+ *   bt search waits [WORDS] (r19-le) a search asked for waits for WORDS (the
+ *                          library's nspire_bt_scan_waits), or no longer
  *   bt connect ok|fail     what a connect does (ok: a pad pairs and comes in,
  *                          headphones connect, other: "not a controller or
  *                          headphones"; fail: "Couldn't connect")
@@ -95,6 +98,9 @@
 #include <string.h>
 #include "nspire_bt.h"
 #include "bt_port.h"
+#include "nspire_latency.h"
+#include "nspire_bt_glue.h"
+#include "nspire_usbpad_glue.h"
 
 double host_hw_now(void);
 const char *host_hw_out_dir(void);
@@ -124,6 +130,12 @@ static int hung, hung_fires, hung_backs, hp_recall, nomem;
 static char le_problem[48];             /* bt le refuse */
 static int hub_recovering_now;      /* bt hub recovering on|off */
 
+/* (r19-usb) the dongle on the hub, for host_usbpad.c's usbpad_os_hub_power */
+int host_bt_dongle_present(void)
+{
+  return dongle;
+}
+
 /* the glue's stand-in for hub17's nspire_hub_recovering (weak there) */
 int host_bt_hub_recovering(void)
 {
@@ -138,8 +150,34 @@ static uint32_t plog_n;
 static double on_at = -1;
 static volatile uint32_t idle_word;     /* the port's: nonzero while a dongle is in or news is pending */
 static struct usbpad_state pads[NSPIRE_BT_PADS];
+/* (r19-lat) "bt reports MS [PHASE]": the connected pads send a report every
+ * MS ms (from PHASE ms), stamped as they send it (host_latency.c), with the
+ * script's pad keys then; the dongle's bulk IN transfers (several queued)
+ * take each one at once and complete it, but the completion runs only where
+ * the USB interrupt is taken (an interrupt window: host_bt_irq_window; an OS
+ * sleep: all through it): then the report is in the port's ring;
+ * nspire_bt_poll() hands the ring to the library (the pads' state is the
+ * newest report's), nspire_bt_poll_input() reads it ahead (the newest
+ * report's state, the ring left as it is). Without it: the pads' state is
+ * the script's keys at each poll, as before. */
+uint32_t host_latency_send(int src, double stamp);
+void host_latency_visible(int src, uint32_t seq);
+int host_latency_before(void);
+static double rp_ms, rp_phase, rp_next = -1;
+#define RPQ 512
+static struct
+{
+  double stamp;
+  uint32_t buttons, seq;
+  uint8_t in_ring;
+} rq[RPQ];
+static unsigned rq_rd, rq_wr;
+static int rp_ahead_on;
+static struct usbpad_state rp_ahead[NSPIRE_BT_PADS];
+static unsigned long n_ahead_calls, n_ahead_reports;
 static char pad_names[NSPIRE_BT_PADS][32];
 static int audio_on, audio_mode = -1;
+static unsigned audio_latency_ms = 100;
 static double st_speed = 1.0;
 static unsigned st_ring = 123, st_ahead, st_sink;
 static char hp_name[32];
@@ -178,6 +216,7 @@ struct dev
 };
 static struct dev devs[NDEV];
 static double switching_until;   /* (r19-bt: "bt starting S" / "bt stopping S") */
+static int listening;            /* (2026-12-04: "bt listen on|off") */
 static int switching_kind;
 static int ndev;
 static double scan_until = -1, scan_from;
@@ -379,13 +418,31 @@ static void dongle_out(void)
 
 static void fatal_now(void);
 
+static char scan_waits[48];
+static char attempt_lines[8][120];
+static int n_attempt_lines;
+
 void host_bt_script(const char *line)
 {
   char w1[32] = "", w2[32] = "", w3[32] = "";
   const char *rest;
 
   sscanf(line, "%31s %31s %31s", w1, w2, w3);
-  if (!strcmp(w1, "dongle") && !strcmp(w2, "reoffer"))
+  if (!strcmp(w1, "dongle") && !strcmp(w2, "lossprobe"))
+  {
+    /* The USB detach has reached the port, but nspire_bt_poll() has not yet
+     * processed it: sample the same frame path before and after the loss. */
+    uint32_t wired_before = nspire_usbpad_keys();
+    uint32_t before = nspire_bt_glue_poll(0x3ffffffe);
+    uint32_t after, wired_after;
+    dongle = 0;
+    idle_word = 1;
+    after = nspire_bt_glue_poll(0x3fffffff);
+    wired_after = nspire_usbpad_keys();
+    bt_log("lossprobe: bt %x -> %x, wired %x -> %x", before, after, wired_before, wired_after);
+    dongle_out();
+  }
+  else if (!strcmp(w1, "dongle") && !strcmp(w2, "reoffer"))
   {
     int s;
     hp_recall = audio_on;
@@ -414,8 +471,10 @@ void host_bt_script(const char *line)
       idle_word = 1;
       if (started && (state == NSPIRE_BT_NO_DONGLE || state == NSPIRE_BT_STARTING || state == NSPIRE_BT_FAILED))
       {
+        /* (r19-quiet) "bt dongle in S": its bring-up takes S seconds (the settle, the firmware, the start) */
+        double take = w3[0] ? atof(w3) : 0.3;
         state = NSPIRE_BT_STARTING;
-        on_at = host_hw_now() + 0.3;
+        on_at = host_hw_now() + (take > 0 ? take : 0.3);
       }
     }
     else
@@ -441,6 +500,12 @@ void host_bt_script(const char *line)
     state = NSPIRE_BT_FAILED;
     bt_port_log("memory: no 28704 bytes for the USB rings (Bluetooth holds 12832, its peak 12832)");
     post(NSPIRE_BT_EV_FAILED, -1, 0, 0, NULL, NULL, NSPIRE_BT_EPORT);
+  }
+  else if (!strcmp(w1, "reports"))
+  {
+    rp_ms = atof(w2) / 1000.0;
+    rp_phase = w3[0] ? atof(w3) / 1000.0 : 0;
+    rp_next = -1;
   }
   else if (!strcmp(w1, "keys"))
   {
@@ -713,11 +778,23 @@ void host_bt_script(const char *line)
   }
   else if (!strcmp(w1, "startup"))
   {
+    bt_port_start_step("USB: the rings for the dongle's packets taken");
     bt_port_start_step("USB: its first requests (GET_DESCRIPTOR, the request limit: 5 s at most)");
-    bt_port_start_step("the firmware files read (file I/O, 4 KB a poll)");
     bt_port_start_step("BTstack power on: HCI Reset, the chipset's start (requests)");
     bt_port_start_step("the firmware upload (Realtek Download commands, one a poll)");
   }
+  else if (!strcmp(w1, "search") && !strcmp(w2, "waits"))
+  {
+    /* (r19-le) "bt search waits WORDS": a search asked for waits for WORDS; "bt search waits": it no longer does */
+    rest = line + strspn(line, " ");
+    rest += strcspn(rest, " ");
+    rest += strspn(rest, " ");
+    rest += strcspn(rest, " ");
+    rest += strspn(rest, " ");
+    snprintf(scan_waits, sizeof(scan_waits), "%s", rest);
+  }
+  else if (!strcmp(w1, "listen"))
+    listening = !strcmp(w2, "on");   /* (2026-12-04) "bt listen on|off": the player's connect waits for the pad's call */
   else if (!strcmp(w1, "startup-done"))
     bt_port_start_step("up: BTstack WORKING");
   else if (!strcmp(w1, "event"))
@@ -729,7 +806,11 @@ void host_bt_script(const char *line)
       { "headphones", NSPIRE_BT_EV_AUDIO_CONNECTED, 0 }, { "headphonesout", NSPIRE_BT_EV_AUDIO_DISCONNECTED, 0 },
       { "paired", NSPIRE_BT_EV_PAIRED, 0 }, { "failedconnect", NSPIRE_BT_EV_CONNECT_FAILED, 4 },
       { "notsupported", NSPIRE_BT_EV_NOT_SUPPORTED, 0 },
-      { "restarted", NSPIRE_BT_EV_CONNECT_FAILED, NSPIRE_BT_ERESTART } };
+      { "restarted", NSPIRE_BT_EV_CONNECT_FAILED, NSPIRE_BT_ERESTART },
+      /* (r19-le) a failure's reason: no answer, the pairing refused, the radio busy, no set-up, the link lost */
+      { "noanswer", NSPIRE_BT_EV_CONNECT_FAILED, 0x04 }, { "pairrefused", NSPIRE_BT_EV_CONNECT_FAILED, 0x06 },
+      { "busy", NSPIRE_BT_EV_CONNECT_FAILED, 0x0C }, { "nosetup", NSPIRE_BT_EV_CONNECT_FAILED, 0x10 },
+      { "dropped", NSPIRE_BT_EV_CONNECT_FAILED, 0x13 } };
     unsigned i;
     rest = line;
     rest += strspn(rest, " ");
@@ -994,6 +1075,7 @@ void bt_port_start_step(const char *what)
   char line[160];
   snprintf(line, sizeof(line), "bt start: step %u: %s", ++n, what);
   bt_log("%s", line);
+  bt_port_log("%s", line);   /* (as the port's: the line in its log, then the hook) */
   if (port_cfg.stop_step)
     port_cfg.stop_step(line);
 }
@@ -1020,6 +1102,7 @@ int nspire_bt_stop_within(unsigned ms)
   int links = audio_on || nspire_bt_pad_count();
 
   bt_log("stop within %u ms (polls %lu, sound frames written %lu)", ms, polls, frames_written);
+  bt_log("read ahead %lu times, %lu reports", n_ahead_calls, n_ahead_reports);
   bt_port_stop_step(NULL);
   bt_port_stop_step("the links dropped (disconnects, the scan stopped; waited for ms / 3 at most)");
   if (links && ms >= 600 && !dead)
@@ -1056,6 +1139,102 @@ int nspire_bt_state(void)
 {
   return state;
 }
+
+static int rp_pads(void)
+{
+  int i, n = 0;
+  for (i = 0; i < NSPIRE_BT_PADS; i++)
+    n += pads[i].connected;
+  return n && dongle && state == NSPIRE_BT_ON;
+}
+
+/* the reports the pads sent by t: in the dongle, their completions waiting for the interrupt */
+static void rp_make(double t)
+{
+  if (rp_ms <= 0 || !rp_pads())
+  {
+    rp_next = -1;
+    rq_rd = rq_wr;   /* (a pad gone, the dongle out: what was on its way with them) */
+    return;
+  }
+  if (rp_next < 0)
+  {
+    long k = (long)((t - rp_phase) / rp_ms) + 1;
+    rp_next = rp_phase + (double)k * rp_ms;
+  }
+  while (rp_next <= t)
+  {
+    unsigned i = rq_wr % RPQ;
+    if (rq_wr - rq_rd >= RPQ)
+      rq_rd++;   /* (the ring full: the oldest dropped) */
+    rq[i].stamp = rp_next;
+    rq[i].buttons = ((host_hw_pad_keys() & keys_mask) | keys_extra) & 0x3FFFFu;
+    rq[i].seq = host_latency_send(NSPIRE_LAT_BT, rp_next);
+    rq[i].in_ring = 0;
+    rq_wr++;
+    rp_next += rp_ms;
+  }
+}
+
+static void rp_serve(double t)
+{
+  unsigned k;
+
+  rp_make(t);
+  for (k = rq_rd; k != rq_wr; k++)
+    if (rq[k % RPQ].stamp <= t)
+      rq[k % RPQ].in_ring = 1;
+}
+
+void host_bt_irq_window(void)
+{
+  if (rp_ms > 0 && started)
+    rp_serve(host_hw_now());
+}
+
+void host_bt_irq_span(double from, double to)
+{
+  (void)from;
+  if (rp_ms > 0 && started)
+    rp_serve(to);
+}
+
+#if NSPIRE_BT_API_LEVEL >= 4
+int nspire_bt_poll_input(void)
+{
+  unsigned k, n = 0, last = 0;
+  int i;
+
+  n_ahead_calls++;
+  if (rp_ms <= 0 || !started || !rp_pads() || host_latency_before())
+    return 0;   /* (GPSP_HOST_LATENCY=before: the library before API level 4 had none) */
+  rp_make(host_hw_now());
+  for (k = rq_rd; k != rq_wr && rq[k % RPQ].in_ring; k++, n++)
+    last = k % RPQ;
+  if (!n)
+    return 0;
+  for (i = 0; i < NSPIRE_BT_PADS; i++)
+  {
+    rp_ahead[i] = pads[i];
+    if (pads[i].connected)
+    {
+      rp_ahead[i].buttons = rq[last].buttons;
+      rp_ahead[i].reports = pads[i].reports + n;   /* (2026-12-12) the ones the full poll hasn't taken yet too */
+    }
+  }
+  rp_ahead_on = 1;
+  host_latency_visible(NSPIRE_LAT_BT, rq[last].seq);
+  n_ahead_reports += n;
+  return (int)n;
+}
+
+const struct usbpad_state *nspire_bt_pad_ahead(int slot)
+{
+  if (rp_ahead_on && slot >= 0 && slot < NSPIRE_BT_PADS)
+    return &rp_ahead[slot];
+  return nspire_bt_pad(slot);
+}
+#endif
 
 int nspire_bt_poll(void)
 {
@@ -1112,9 +1291,28 @@ int nspire_bt_poll(void)
     devs[ndev - 1].d.rssi = -50;
     lists();
   }
-  for (i = 0; i < NSPIRE_BT_PADS; i++)
-    if (pads[i].connected)
-      pads[i].buttons = ((host_hw_pad_keys() & keys_mask) | keys_extra) & 0x3FFFFu;
+  rp_ahead_on = 0;
+  if (rp_ms > 0)
+  {
+    /* the port's ring to the library: the pads' state the newest report's */
+    unsigned k, last = 0, n = 0;
+    rp_make(now);
+    for (k = rq_rd; k != rq_wr && rq[k % RPQ].in_ring; k++, n++)
+      last = k % RPQ;
+    rq_rd = k;
+    for (i = 0; n && i < NSPIRE_BT_PADS; i++)
+      if (pads[i].connected)
+      {
+        pads[i].buttons = rq[last].buttons;
+        pads[i].reports += n;
+      }
+    if (n)
+      host_latency_visible(NSPIRE_LAT_BT, rq[last].seq);
+  }
+  else
+    for (i = 0; i < NSPIRE_BT_PADS; i++)
+      if (pads[i].connected)
+        pads[i].buttons = ((host_hw_pad_keys() & keys_mask) | keys_extra) & 0x3FFFFu;
   if (ev_rd != ev_wr)
     r |= NSPIRE_BT_EVENTS;
   if (want_flush)
@@ -1249,7 +1447,33 @@ void nspire_bt_scan_stop(void)
 
 int nspire_bt_scanning(void)
 {
-  return scan_until >= 0;
+  return scan_until >= 0 || scan_waits[0];
+}
+
+/* (API level 4, r19-le) "bt search waits WORDS" / "bt search waits": a search asked for that waits */
+const char *nspire_bt_scan_waits(void)
+{
+  return scan_waits;
+}
+
+/* (API level 5, 2026-12-04) "bt listen on|off": the player's connect under way waits for the pad's own call */
+int nspire_bt_listening(const uint8_t addr[6])
+{
+  return listening && pend_find(dev_by_addr(addr)) == 0;
+}
+
+/* the player's attempts, as the library keeps them: one line per connect asked here */
+int nspire_bt_attempt_count(void)
+{
+  return n_attempt_lines;
+}
+
+int nspire_bt_attempt_text(int i, char *buf, unsigned size)
+{
+  if (i < 0 || i >= n_attempt_lines || !buf || !size)
+    return 0;
+  snprintf(buf, size, "%s", attempt_lines[i]);
+  return (int)strlen(buf);
 }
 
 int nspire_bt_scan_count(void)
@@ -1269,6 +1493,9 @@ int nspire_bt_connect(const uint8_t addr[6])
     return NSPIRE_BT_ESTATE;
   if (!v)
     return NSPIRE_BT_ENOTFOUND;
+  if (n_attempt_lines < 8)   /* (the record: one line per connect asked) */
+    snprintf(attempt_lines[n_attempt_lines++], sizeof(attempt_lines[0]), "attempt %s: asked",
+             v->d.name[0] ? v->d.name : "(address only)");
   if (v->d.le && le_problem[0])
   {
     /* (the library: LE off on this dongle; r19-bt: any other LE device is tried, looked at for a HID service
@@ -1276,6 +1503,9 @@ int nspire_bt_connect(const uint8_t addr[6])
     bt_log("connect %s: refused (%s)", v->d.name[0] ? v->d.name : "(address only)", le_problem);
     return NSPIRE_BT_ENOTSUP;
   }
+  scan_waits[0] = 0;
+  if (scan_until >= 0)
+    nspire_bt_scan_stop();
   set_held(v, 0);
   if (auto_dev == v)
   {
@@ -1465,24 +1695,43 @@ int nspire_bt_audio_active(void)
   return audio_on;
 }
 
+static void audio_log(unsigned frames);
 void nspire_bt_audio_frame_begin(int mode)
 {
+  static int on = -1;
+  if (on < 0)
+    on = getenv("GPSP_HOST_BT_AUDIO_LOG") != NULL;
+  if (on)
+    bt_log("audio frame at %.6f: mode %d", host_hw_now(), mode);   /* (r19-lat: latency_tests.py sound) */
   if (mode != audio_mode)
     bt_log("audio mode %d", mode);
   audio_mode = mode;
 }
 
+static void audio_log(unsigned frames);
 unsigned nspire_bt_audio_write(const int16_t *lr, unsigned frames)
 {
   (void)lr;
+  audio_log(frames);
   writes++;
   frames_written += frames;
   return frames;
 }
 
+/* (r19-lat) GPSP_HOST_BT_AUDIO_LOG=1: each write to the headphones, when and how much (latency_tests.py sound) */
+static void audio_log(unsigned frames)
+{
+  static int on = -1;
+  if (on < 0)
+    on = getenv("GPSP_HOST_BT_AUDIO_LOG") != NULL;
+  if (on)
+    bt_log("audio write at %.6f: %u frames, mode %d", host_hw_now(), frames, audio_mode);
+}
+
 unsigned nspire_bt_audio_write_mix(uint32_t *w1, unsigned n1, uint32_t *w2, unsigned n2, unsigned flags)
 {
   (void)w1; (void)w2; (void)flags;
+  audio_log(n1 + n2);
   writes++;
   frames_written += n1 + n2;
   return n1 + n2;
@@ -1502,7 +1751,8 @@ void nspire_bt_audio_set_volume(unsigned vol256)
 
 void nspire_bt_audio_set_latency(unsigned ms)
 {
-  (void)ms;
+  audio_latency_ms = ms;
+  bt_log("audio buffer %u ms", ms);
 }
 
 static unsigned codec_bitpool;
@@ -1522,7 +1772,7 @@ void nspire_bt_audio_stats(struct nspire_bt_audio_stats *s)
     s->rate = 44100;
     s->channels = codec_mono == 1 ? 1 : 2;
     s->bitpool = codec_bitpool ? (uint8_t)codec_bitpool : 35;
-    s->target_ms = 123;
+    s->target_ms = audio_latency_ms + 23;  /* eight 128-sample SBC blocks at 44.1 kHz */
     s->ring_ms = st_ring;
     s->ahead_ms = st_ahead;
     s->sink_delay_ms = st_sink;

@@ -130,6 +130,11 @@ void init_main(void)
 #endif
 }
 
+#ifdef NSPIRE_BUILD
+/* (2026-12-11) the late latch: the buttons again where the game reads them (nspire_input.c) */
+void nspire_input_vblank(void) __attribute__((weak));
+#endif
+
 // Transition from vrefresh to vblank, once a frame: out of line (and not
 // in the hot section) so update_gba stays small.
 static __attribute__((noinline)) u32 enter_vblank(u32 dispstat,
@@ -156,6 +161,10 @@ static __attribute__((noinline)) u32 enter_vblank(u32 dispstat,
     if(dma[i].start_type == DMA_START_VBLANK)
       dma_transfer(i, dma_cycles);
   }
+#ifdef NSPIRE_BUILD
+  if (nspire_input_vblank)
+    nspire_input_vblank();
+#endif
   return dispstat;
 }
 

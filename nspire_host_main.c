@@ -29,6 +29,7 @@
 #include "nspire_os.h"
 #include "nspire_exit.h"
 #include "nspire_usbpad_glue.h"
+#include "nspire_usbquiet.h"
 #include "nspire_gbz.h"
 
 #include <os.h>
@@ -171,6 +172,35 @@ static void ChangeWorkingDirectory(char *exe)
   }
 }
 
+/* (r19-usb-quit) The file's bytes as the start read them (romdir_known: it
+ * was read), so the quit compares in memory: its own read was a CX file
+ * call of every quit, and its write came at most of them ("folder written
+ * 195-209" in the CX's markers, 7-14 where nothing was written). */
+static char romdir_at_start[600];
+static int romdir_known;
+
+/* The same folder: the separators and a closing one aside, the case aside
+ * (TI's file system ignores it). */
+static int romdir_same(const char *a, const char *b)
+{
+  size_t na = strlen(a), nb = strlen(b), i;
+
+  while (na && (a[na - 1] == '/' || a[na - 1] == '\\'))
+    na--;
+  while (nb && (b[nb - 1] == '/' || b[nb - 1] == '\\'))
+    nb--;
+  if (na != nb)
+    return 0;
+  for (i = 0; i < na; i++)
+  {
+    char x = a[i] == '\\' ? '/' : (char)tolower((unsigned char)a[i]);
+    char y = b[i] == '\\' ? '/' : (char)tolower((unsigned char)b[i]);
+    if (x != y)
+      return 0;
+  }
+  return 1;
+}
+
 /* The file list's last folder, kept in the saves folder. */
 static void switch_to_romdir(void)
 {
@@ -182,9 +212,14 @@ static void switch_to_romdir(void)
   if (file_check_valid(romdir_file))
   {
     r = file_read(romdir_file, buff, sizeof(buff) - 1);
-    if (r > 0)
+    if (r >= 0)
     {
       buff[r] = 0;
+      memcpy(romdir_at_start, buff, (size_t)r + 1);   /* (as read: the quit's compare) */
+      romdir_known = 1;
+    }
+    if (r > 0)
+    {
       while (r > 0 && isspace((unsigned char)buff[r - 1]))
         buff[--r] = 0;
       chdir(buff);
@@ -207,20 +242,33 @@ static void save_romdir(void)
     return;
   nspire_save_file(path, sizeof(path), "gpsp_romdir.tns");
   /* EXIT-3: the same folder as the file says: no write (one of the CX's
-   * slow writes at every quit). */
-  len = 0;
-  if ((f = fopen(path, "rb")) != NULL)
+   * slow writes at every quit). (r19-usb-quit) Compared with what the start
+   * read, in memory, as the same folder whatever its separators and case;
+   * read here only when the start had no file. */
+  if (romdir_known)
   {
-    len = fread(old, 1, sizeof(old) - 1, f);
-    fclose(f);
+    if (romdir_same(romdir_at_start, dir))
+      return;
   }
-  if (len == strlen(dir) && !memcmp(old, dir, len))
-    return;
+  else
+  {
+    len = 0;
+    if ((f = fopen(path, "rb")) != NULL)
+    {
+      len = fread(old, 1, sizeof(old) - 1, f);
+      fclose(f);
+    }
+    old[len < sizeof(old) ? len : sizeof(old) - 1] = 0;
+    if (romdir_same(old, dir))
+      return;
+  }
   file_open(romdir_file, path, write);
   if (file_check_valid(romdir_file))
   {
     file_write(romdir_file, dir, strlen(dir));
     file_close(romdir_file);
+    snprintf(romdir_at_start, sizeof(romdir_at_start), "%s", dir);
+    romdir_known = 1;
   }
 }
 
@@ -371,6 +419,18 @@ static void save_job_frame(void)
       nspire_backup_step();
       if (file)
         nspire_reuse_pictures_forget();
+    }
+  }
+  else if (nspire_usb_quiet_settings_now())
+  {
+    /* (r19-quiet) the settings a menu closed with while the USB tree was busy: here once it is quiet (10 s at
+     * the most), at a frame's end as a save's file part is */
+    if (nspire_audio_save_frame(1, NSPIRE_SAVE_OS))
+    {
+      nspire_clock_normal();
+      save_config_file();
+      nspire_clock_game();
+      nspire_reuse_pictures_forget();
     }
   }
   else
@@ -680,7 +740,11 @@ static int start_game(const char *rom_path)
     if (resume_on_drive)
       loaded = states_drive_load(resume) == 1;
     else
+    {
+      states_timing_routine = 1;   /* (r19-usb-quit: the start's resume, a routine load) */
       loaded = states_load(resume) == 1;
+      states_timing_routine = 0;
+    }
     if (loaded)
       nspire_osd_message(resume_on_drive ? "Resumed from slot %d (USB drive)" : "Resumed from slot %d", resume + 1);
     else
@@ -810,8 +874,10 @@ static void leave_game(void)
     if (!nspire_saves_exit_save())
     {
       int slot = nspire_save_target();
+      states_timing_routine = 1;
       if (slot >= 0 && states_save(slot))
         savestate_slot = (u32)slot;
+      states_timing_routine = 0;
     }
     nspire_exit_step("state saved");
   }
@@ -836,6 +902,7 @@ void quit(void)
 {
   int untouched;
 
+  nspire_usb_quiet_exit_wait();   /* (2026-12-02: a device just pulled out: its 5 s first) */
   nspire_frameskip_screen_taken();   /* (r19-fix: the closing screen's) */
   picture_at_quit();
   nspire_exit_begin();
@@ -955,6 +1022,7 @@ void quit(void)
 void nspire_quit_game(void)
 {
   states_serve_os = 0;   /* (r19-fix: the quit's saves as it always ran them, from the menu too; never back) */
+  nspire_usb_quiet_exit_wait();   /* (2026-12-02: a device just pulled out: its 5 s first) */
   nspire_frameskip_screen_taken();
   picture_at_quit();
   nspire_exit_begin();
@@ -1043,8 +1111,6 @@ static void core_bootstrap(void)
 }
 
 /* ---- Playing ---- */
-
-static int in_speed_test;
 
 /* The game jumped where no code can run (nspire_bad_jump, cpu.h): a damaged
  * ROM (an Advance Wars from a bad dump does it as it starts) or a game gone
@@ -1174,7 +1240,7 @@ static void run_frame(void)
   u32 output_ticks = 0;
 
   /* Discard old PCM before frame pacing or logging can yield to USB. */
-  nspire_audio_frame_begin(!in_speed_test && nspire_pace == PACE_NORMAL ? (synchronize_flag ? 1 : 2) : 0);
+  nspire_audio_frame_begin(nspire_pace == PACE_NORMAL ? (synchronize_flag ? 1 : 2) : 0);
 
   if (picture_log_pending)
   {
@@ -1218,9 +1284,7 @@ static void run_frame(void)
 #endif
   if (nspire_bad_jump || nspire_rom_page_damaged)
   {
-    /* The speed test stops and puts the game back as it was. */
-    if (!in_speed_test)
-      game_stopped();
+    game_stopped();
     return;
   }
 
@@ -1415,158 +1479,6 @@ static void emulation_loop(void)
   }
 }
 
-/* ---- Speed test ---- */
-
-struct speed_test_part
-{
-  const char *name;
-  enum nspire_pace_mode pace;
-  u32 seconds;
-};
-
-static const struct speed_test_part speed_test_parts[] =
-{
-  { "Normal play, frameskip off", PACE_NORMAL, 10 },
-  { "No limit, every frame drawn", PACE_UNCAPPED_DRAW_ALL, 5 },
-  { "No limit, nothing drawn", PACE_UNCAPPED_DRAW_NONE, 5 },
-  { "Fast forward, frameskip off", PACE_FAST_FORWARD, 5 },
-};
-
-#define SPEED_TEST_PARTS (int)(sizeof(speed_test_parts) / sizeof(speed_test_parts[0]))
-#define TENTHS(v) (unsigned)((v) / 10), (unsigned)((v) % 10)
-
-/* Runs the game from where it is in four ways and reports frames per
- * second and where each frame's time goes; the game is put back as it was.
- * Called from the menu. */
-void nspire_speed_test(void)
-{
-  struct nspire_perf_stats stats[SPEED_TEST_PARTS];
-  void *snapshot;
-  u32 saved_type = current_frameskip_type;
-  u32 saved_value = frameskip_value, saved_fps = nspire_fps_overlay, saved_sync = synchronize_flag;
-  u32 mhz;
-  int done = 0, stopped = 0, i;
-  const unsigned char *own = nspire_gui_own_keys;
-  char path[600], line[300];
-  FILE *f;
-
-  if (!gamepak_filename[0])
-    return;
-  snapshot = states_snapshot();
-  if (!snapshot)
-  {
-    nspire_osd_message("Not enough memory for the speed test");
-    return;
-  }
-
-  nspire_gui_own_keys = NULL;
-  nspire_frameskip_screen_taken();
-  video_resolution_small();
-  nspire_clock_game();
-  mhz = nspire_cpu_mhz();
-  keys_wait_release();
-  synchronize_flag = 1;
-  in_speed_test = 1;
-  for (i = 0; i < SPEED_TEST_PARTS && !stopped; i++)
-  {
-    const struct speed_test_part *part = &speed_test_parts[i];
-    struct nspire_perf base;
-    u32 length = part->seconds * NSPIRE_TICK_HZ;
-
-    states_restore(snapshot);
-    current_frameskip_type = no_frameskip;
-    nspire_fps_overlay = 2;
-    nspire_pace = part->pace;
-    nspire_osd_message("Speed test %d/%d (esc stops it)", i + 1, SPEED_TEST_PARTS);
-    nspire_reset_timing();
-    nspire_perf_on = 1;
-    base = nspire_perf_totals;
-    while (nspire_ticks() - base.start < length &&
-           nspire_perf_totals.frames - base.frames < part->seconds * 400)
-    {
-      nspire_input_release_all();
-      keys_poll();
-      if (key_pressed(KEY_ESC) || nspire_gui_button_pressed(ACTION_B))
-      {
-        stopped = 1;
-        break;
-      }
-      run_frame();
-      if (nspire_bad_jump || nspire_rom_page_damaged)
-      {
-        stopped = 1;
-        break;
-      }
-    }
-    stats[i] = nspire_perf_since(&base, nspire_ticks());
-    done = i + 1;
-  }
-
-  in_speed_test = 0;
-  nspire_bad_jump = 0;
-  nspire_rom_page_damaged = 0;
-  nspire_pace = PACE_NORMAL;
-  current_frameskip_type = saved_type;
-  frameskip_value = saved_value;
-  nspire_fps_overlay = saved_fps;
-  synchronize_flag = saved_sync;
-  states_restore(snapshot);
-  free(snapshot);
-  nspire_osd_clear();
-  nspire_clock_normal();
-  video_resolution_large();
-
-  /* A new file each run: appending has garbled files on the calculator. */
-  nspire_save_file(path, sizeof(path), "gpsp_results.txt.tns");
-  f = fopen(path, "w");
-  if (f)
-  {
-    fprintf(f, "== %s (%s), cpu %u MHz, %s LCD, scaling %u\n", gamepak_title, gamepak_code,
-            (unsigned)mhz, nspire_lcd_portrait ? "portrait" : "landscape", (unsigned)screen_scale);
-    nspire_clock_report(line, sizeof(line));
-    fprintf(f, "%s\n", line);
-    nspire_brightness_report(line, sizeof(line));
-    fprintf(f, "%s\n", line);
-    nspire_timer_report(line, sizeof(line));
-    fprintf(f, "%s\n", line);
-    for (i = 0; i < done; i++)
-      fprintf(f, "%s:\n  game %u.%u fps, drawn %u.%u; per frame: cpu %u.%u, gfx %u.%u, out %u.%u, idle %u.%u ms\n",
-              speed_test_parts[i].name, TENTHS(stats[i].game_fps), TENTHS(stats[i].drawn_fps),
-              TENTHS(stats[i].cpu_ms), TENTHS(stats[i].render_ms), TENTHS(stats[i].output_ms),
-              TENTHS(stats[i].idle_ms));
-    fclose(f);
-  }
-
-  /* Results, until a key is pressed. */
-  {
-    struct ui_speed_view view;
-    memset(&view, 0, sizeof(view));
-    view.mhz = (unsigned)mhz;
-    view.stopped = stopped;
-    for (i = 0; i < done && i < 4; i++)
-    {
-      struct ui_speed_part *p = &view.parts[view.count++];
-      p->name = speed_test_parts[i].name;
-      p->fast_forward = speed_test_parts[i].pace == PACE_FAST_FORWARD;
-      p->game_fps = stats[i].game_fps;
-      p->drawn_fps = stats[i].drawn_fps;
-      p->cpu_ms = stats[i].cpu_ms;
-      p->gfx_ms = stats[i].render_ms;
-      p->out_ms = stats[i].output_ms;
-    }
-    keys_wait_release();
-    ui_speed_draw(&view);
-    do
-    {
-      update_at_vblank();
-      keys_poll();
-    } while (!any_key_down() && !nspire_gui_button_down(ACTION_A) && !nspire_gui_button_down(ACTION_B));
-  }
-  keys_wait_release();
-  nspire_gui_own_keys = own;
-  nspire_reset_timing();
-}
-
 /* ---- Start ---- */
 
 /* ROMs opened from the calculator's documents start this gpSP: Ndless keeps
@@ -1696,6 +1608,8 @@ int main(int argc, char *argv[])
   nspire_save_dir_make();
   /* (r19-usb) the last run's exit trail, if it never reached its hand-back */
   nspire_exit_trail_check();
+  /* (r19-quiet) the last run's USB-busy marker, if it stopped in such a time */
+  nspire_usb_quiet_start();
   nspire_move_old_documents_files();
   nspire_move_old_files(main_path, 1);
   nspire_tidy_save_folder();

@@ -90,6 +90,7 @@ uint32_t nspire_os_task_var;
 static int state;   /* 0: not looked for; 1: found; -1: not */
 static const char *why = "not looked for";
 static u32 sleep_at, task_var, matches;
+static int sleep_known;   /* (r19-usb-quit) found at the OS build's known address, no scan */
 static void (*tcc_sleep)(unsigned ticks);
 /* The OS's tick in 1/256 timer ticks, and when a sleep last came back (just
  * past one of its ticks). */
@@ -262,14 +263,56 @@ uint32_t nspire_os_ready_cost(uint32_t *at)
   return ready_cost;
 }
 
+/* (r19-usb-quit) TCC_Sleep where the whole scan found it, once each, on the
+ * OS builds that have run gpSP (every link log of each: one match there):
+ * the OS's id word (OS_ID_WORD) and the address. Looked at first, with the
+ * scan's own checks (the three words and the body's hash); anything else
+ * (another build, a mismatch) is the scan's. The scan reads 16 MB of the
+ * OS's code: ~0.4 s on a CX at 132 MHz, in the run's first OS sleep (a
+ * plain run's quit: Bluetooth's stop). */
+#define OS_ID_WORD     0x10000020u   /* (as below: the OS's id word) */
+static const struct { u32 id, sleep; } known_sleep[] = {
+  { 0x103b1e60u, 0x103b11d0u },   /* 4.5.0.1180 CAS CX */
+  { 0x10429ec0u, 0x1042926cu },   /* 6.4.0.74 CX II */
+};
+
+static int sleep_code_at(u32 at)
+{
+  return word(at) == 0xe92d4010u && word(at + 4) == 0xe24dd008u && word(at + 8) == 0xe1a04000u && sleep_body(at);
+}
+
+/* TCC_Sleep at the OS build's known place, checked; 0: the scan's to find */
+static u32 known_sleep_at(u32 id)
+{
+  unsigned k;
+
+  for (k = 0; k < sizeof(known_sleep) / sizeof(known_sleep[0]); k++)
+    if (known_sleep[k].id == id && sleep_code_at(known_sleep[k].sleep))
+      return known_sleep[k].sleep;
+  return 0;
+}
+
+#ifdef NSPIRE_OS_FAKE_REGS
+/* tests/host/os_tests.c: the known place's look alone (the scan reads more
+ * words than the tests' register file holds) */
+u32 nspire_os_test_known_sleep(void)
+{
+  return known_sleep_at(word(OS_ID_WORD));
+}
+#endif
+
 static int os_ready_find(void)
 {
   u32 at, t0;
 
   state = -1;
-  for (at = OS_CODE_START; at < OS_CODE_END; at += 4)
-    if (word(at) == 0xe92d4010u && word(at + 4) == 0xe24dd008u && word(at + 8) == 0xe1a04000u &&
-        sleep_body(at))
+  if ((sleep_at = known_sleep_at(word(OS_ID_WORD))) != 0)
+  {
+    matches = 1;
+    sleep_known = 1;
+  }
+  for (at = OS_CODE_START; !sleep_known && at < OS_CODE_END; at += 4)
+    if (sleep_code_at(at))
     {
       if (!matches++)
         sleep_at = at;
@@ -784,9 +827,9 @@ void nspire_os_report(char *text, unsigned size)
     snprintf(text, size, "OS sleep: none (%s; %lu matches)", why, (unsigned long)matches);
     return;
   }
-  snprintf(text, size, "OS sleep: TCC_Sleep at %08lx, current task at %08lx, OS tick %lu us, %lu sleeps; "
+  snprintf(text, size, "OS sleep: TCC_Sleep at %08lx%s, current task at %08lx, OS tick %lu us, %lu sleeps; "
            "keypad interrupt %s, turned on by the OS %lu times; busy cursor turned off %lu times, ",
-           (unsigned long)sleep_at, (unsigned long)task_var,
+           (unsigned long)sleep_at, sleep_known ? " (its OS build's known place, no scan)" : "", (unsigned long)task_var,
            (unsigned long)((u64)os_tick256 * 1000000 / 256 / NSPIRE_TICK_HZ), (unsigned long)sleeps,
            word(IRQ_ENABLE) & (1u << 16) ? "on" : "off (gpSP has the keys)", (unsigned long)keypad_retaken,
            (unsigned long)cursor_offs);
@@ -952,6 +995,11 @@ static int model_cx2(void)
   if (cx2 < 0)
     cx2 = is_cx2;
   return cx2;
+}
+
+int nspire_os_cx2(void)
+{
+  return model_cx2();
 }
 
 static int usb_kind(void)

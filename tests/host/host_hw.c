@@ -165,6 +165,7 @@ int host_link_trace(const char *path);
 void host_link_frame(int drawn);
 void host_link_measure(int on);
 void host_link_report(FILE *f);
+void host_link_time(double seconds);
 void host_os_keys_report(FILE *f);
 void host_usbpad_script(const char *line);
 void host_bt_script(const char *line);   /* host_bt.c: "bt ..." lines */
@@ -458,6 +459,48 @@ static void write_ppm(const char *name)
 
 unsigned nspire_link_log_live_writes(void);
 static long log_file_writes, log_file_writes_at_quit = -1;   /* __wrap_fopen */
+/* (r19-usb-quit) from nspire_exit_begin on: files opened to write or append
+ * in the calculator's folders (their names, in order), stats, removes and
+ * renames: each a file call of the OS, ~26 ms on a CX */
+static int exit_began;
+static long exit_file_writes, exit_file_reads, exit_stats, exit_removes, exit_renames;
+static char exit_files[3000], exit_calls[6000];
+/* (r19-quiet) every storage call while gpSP runs (its own files: writes and appends, removes, renames, opens
+ * to write), and those made while the USB tree was busy (nspire_usbquiet.h; the marker's own counted apart):
+ * the report's run_file_calls, busy_file_calls, busy_file_call_list, busy_marker_writes */
+const char *nspire_usb_quiet_why(void) __attribute__((weak));
+void nspire_usb_quiet_file_call(const char *kind, const char *name) __attribute__((weak));
+static long run_file_calls, busy_file_calls, busy_marker_writes;
+static char busy_calls[4000];
+static void run_call(const char *kind, const char *path)
+{
+  const char *base = strrchr(path, '/');
+  base = base ? base + 1 : path;
+  run_file_calls++;
+  if (!exit_began && nspire_usb_quiet_why && nspire_usb_quiet_why())
+  {
+    if (!strcmp(base, "gpsp_usb_busy.txt.tns"))
+      busy_marker_writes++;
+    else
+    {
+      size_t k = strlen(busy_calls);
+      busy_file_calls++;
+      snprintf(busy_calls + k, sizeof(busy_calls) - k, "%s%s:%s@%.2f", k ? "," : "", kind, base, now / TICK_HZ);
+    }
+  }
+  if (nspire_usb_quiet_file_call)
+    nspire_usb_quiet_file_call(kind, path);
+}
+static void exit_call(const char *kind, const char *path)
+{
+  const char *base = strrchr(path, '/');
+  size_t k = strlen(exit_calls);
+  snprintf(exit_calls + k, sizeof(exit_calls) - k, "%s%s:%s", k ? "," : "", kind, base ? base + 1 : path);
+}
+void host_hw_exit_began(void)
+{
+  exit_began = 1;
+}
 /* (r19-usb-exit) The logs written a line at a time: the buffer each was
  * written with last (setvbuf's size, 0 the C library's own: Ndless's newlib
  * gives 1 KB, one OS call each; -1 not written), the report's
@@ -521,6 +564,23 @@ static void write_report(void)
   fprintf(f, "log_live_writes %u\n", nspire_link_log_live_writes());
   fprintf(f, "log_file_writes %ld\n", log_file_writes);
   fprintf(f, "log_file_writes_at_exit %ld\n", log_file_writes_at_quit < 0 ? -1 : log_file_writes - log_file_writes_at_quit);
+  fprintf(f, "exit_file_writes %ld\n", exit_file_writes);
+  fprintf(f, "exit_files_written %s\n", exit_files[0] ? exit_files : "-");
+  fprintf(f, "exit_file_calls %ld\n", exit_file_writes + exit_file_reads + exit_stats + exit_removes + exit_renames);
+  fprintf(f, "exit_file_call_list %s\n", exit_calls[0] ? exit_calls : "-");
+  fprintf(f, "exit_file_kinds writes %ld reads %ld stats %ld removes %ld renames %ld\n", exit_file_writes,
+          exit_file_reads, exit_stats, exit_removes, exit_renames);
+  fprintf(f, "run_file_calls %ld\n", run_file_calls);
+  fprintf(f, "busy_file_calls %ld\n", busy_file_calls);
+  fprintf(f, "busy_file_call_list %s\n", busy_calls[0] ? busy_calls : "-");
+  fprintf(f, "busy_marker_writes %ld\n", busy_marker_writes);
+  {
+    unsigned busy = 0, marks = 0, writes = 0, forced = 0;
+    extern void nspire_usb_quiet_counts(unsigned *, unsigned *, unsigned *, unsigned *) __attribute__((weak));
+    if (nspire_usb_quiet_counts)
+      nspire_usb_quiet_counts(&busy, &marks, &writes, &forced);
+    fprintf(f, "usb_quiet busy %u marks %u busy_writes %u forced %u\n", busy, marks, writes, forced);
+  }
   {
     unsigned i;
     for (i = 0; i < BUFFERED_LOGS; i++)
@@ -756,6 +816,7 @@ static void pass_time(double ticks)
   int seen = 0;
 
   now += ticks;
+  host_link_time(now / TICK_HZ);   /* (the other gpsp-host of a link waits on it at its looks) */
   for (;;)
   {
     /* The CX II's LCD reads 320 lines, an older CX's 240 (as host_hw_lcd_current says). */
@@ -808,6 +869,48 @@ double host_hw_now(void)
 const char *host_hw_out_dir(void)
 {
   return out_dir;
+}
+
+/* nspire_ui.c's test hook: with GPSP_HOST_TEXTS set, each text drawn goes to out/texts.txt the first time it is
+ * drawn (the virtual time, the text): the words a screen shows, which its picture doesn't tell a test. */
+void host_ui_text(const char *s)
+{
+  static int on = -1;
+  static FILE *f;
+  static unsigned long seen[4096];   /* (a hash of each text written: once each; past 4000 of them, every one) */
+  static unsigned kept;
+  unsigned long h = 5381;
+  const char *p;
+  unsigned i;
+
+  if (on < 0)
+    on = getenv("GPSP_HOST_TEXTS") != NULL;
+  if (!on || !s || !*s)
+    return;
+  for (p = s; *p; p++)
+    h = h * 33 + (unsigned char)*p;
+  h |= 1;
+  if (kept < 4000)
+  {
+    for (i = h % 4096; seen[i]; i = (i + 1) % 4096)
+      if (seen[i] == h)
+        return;
+    seen[i] = h;
+    kept++;
+  }
+  if (!f)
+  {
+    char path[4200];
+    snprintf(path, sizeof(path), "%s/texts.txt", out_dir);
+    f = fopen(path, "w");
+    if (!f)
+    {
+      on = 0;
+      return;
+    }
+  }
+  fprintf(f, "%.3f %s\n", now / TICK_HZ, s);
+  fflush(f);
 }
 
 uint32_t host_hw_pad_keys(void)
@@ -1325,6 +1428,29 @@ void __wrap_execute_arm(uint32_t cycles)
     fprintf(frame_trace, "f %.3f %u %d\n", now / MS, game_frame(), !skip_next_frame);
   host_link_frame(!skip_next_frame);
   alarm(NO_PROGRESS_S);   /* a frame ran: the watchdog starts again (main) */
+}
+
+/* (2026-12-11) GPSP_HOST_VBLANK=1: the frame's emulation time up to its line 160 goes by at its vertical blank
+ * (nspire_input.c's late latch calls this), the rest at its end, as on the calculator; without it, all at the
+ * end (every other test's timing, as before). */
+void host_hw_vblank(void)
+{
+  static int on = -1;
+  double share;
+
+  if (on < 0)
+  {
+    const char *e = getenv("GPSP_HOST_VBLANK");
+    on = e && *e == '1';
+  }
+  if (!on || trace_on || nspire_link_state() == LINK_LINKED)
+    return;
+  share = costs[COST_FRAME] * 160.0 / 228.0;
+  if (share > frame_spent)
+  {
+    advance(share - frame_spent);
+    frame_spent = share;
+  }
 }
 
 /* The core counts the cycles it has run here (update_gba). While linked,
@@ -1923,6 +2049,31 @@ FILE *__wrap_fopen(const char *path, const char *mode)
     log_file_writes++;
   if (!strncmp(path, out_dir, strlen(out_dir)))
     return __real_fopen(path, mode);   /* (gpsp-host's own: the report, the pictures) */
+  if (strchr(mode, 'w') || strchr(mode, 'a') || strchr(mode, '+'))
+  {
+    void nspire_file_made(const char *path);
+    run_call(strchr(mode, 'a') ? "append" : "write", path);
+    if (mode[0] != 'r')
+      nspire_file_made(path);   /* (as the calculator's nspire_fswrap.c) */
+  }
+  if (exit_began && (strchr(mode, 'w') || strchr(mode, 'a')))
+  {
+    const char *base = strrchr(path, '/');
+    size_t k = strlen(exit_files);
+    exit_file_writes++;
+    snprintf(exit_files + k, sizeof(exit_files) - k, "%s%s", k ? "," : "", base ? base + 1 : path);
+    exit_call(strchr(mode, 'a') ? "append" : "write", path);
+    /* GPSP_HOST_EXIT_WRITE_MS: what such an open costs (a slow file system); GPSP_HOST_EXIT_WRITE_FILE: only
+     * for names with that in them */
+    if (getenv("GPSP_HOST_EXIT_WRITE_MS") &&
+        (!getenv("GPSP_HOST_EXIT_WRITE_FILE") || strstr(path, getenv("GPSP_HOST_EXIT_WRITE_FILE"))))
+      host_hw_spend(atof(getenv("GPSP_HOST_EXIT_WRITE_MS")) / 1000.0);
+  }
+  else if (exit_began)
+  {
+    exit_file_reads++;
+    exit_call("read", path);
+  }
   if (!file_slot_free())
     return NULL;
   f = __real_fopen(os_path(path, b, sizeof(b)), mode);
@@ -1970,12 +2121,19 @@ size_t __wrap_fwrite(const void *data, size_t size, size_t count, FILE *f)
 }
 
 void nspire_file_gone(const char *path);
+void nspire_file_back(const char *path);
 void nspire_file_list_touched(void);
 
 int __wrap_remove(const char *path)
 {
   const char *given = path;
   char b[1024];
+  run_call("remove", path);
+  if (exit_began)
+  {
+    exit_removes++;
+    exit_call("remove", path);
+  }
   FILE *f = free_storage >= 0 ? fopen(path, "rb") : NULL;
   long size = 0;
   int result;
@@ -2155,6 +2313,11 @@ int __real_open(const char *path, int flags, ...);
 int __wrap_stat(const char *path, struct stat *st)
 {
   char b[1024];
+  if (exit_began)
+  {
+    exit_stats++;
+    exit_call("stat", path);
+  }
   return __real_stat(os_path(path, b, sizeof(b)), st);
 }
 
@@ -2178,9 +2341,18 @@ int __wrap_chdir(const char *path)
 int __wrap_rename(const char *from, const char *to)
 {
   char b[1024], c[1024];
+  run_call("rename", to);
+  if (exit_began)
+  {
+    exit_renames++;
+    exit_call("rename", from);
+  }
   int r = __real_rename(os_path(from, b, sizeof(b)), os_path(to, c, sizeof(c)));
   if (r == 0)
+  {
     nspire_file_gone(from);   /* fast17: as the calculator's nspire_fswrap.c */
+    nspire_file_back(to);     /* (r19-usb-quit: and the name renamed onto is there again) */
+  }
   return r;
 }
 
@@ -2209,6 +2381,16 @@ int __wrap_open(const char *path, int flags, ...)
     va_start(ap, flags);
     mode = (mode_t)va_arg(ap, int);
     va_end(ap);
+  }
+  if (flags & (O_WRONLY | O_RDWR))
+    run_call("open-write", path);
+  if (exit_began)
+  {
+    if (flags & (O_WRONLY | O_RDWR))
+      exit_file_writes++;
+    else
+      exit_file_reads++;
+    exit_call(flags & (O_WRONLY | O_RDWR) ? "open-write" : "open-read", path);
   }
   return __real_open(os_path(path, b, sizeof(b)), flags, mode);
 }

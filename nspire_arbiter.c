@@ -60,6 +60,8 @@ int nspire_usbpad_coming_up(void) { return 0; }
  * nobody restarts the port (weak: never). */
 int nspire_usbhub_present(void) __attribute__((weak, noipa));
 int nspire_usbhub_present(void) { return 0; }
+int nspire_usbhub_supply_off(void) __attribute__((weak, noipa));
+int nspire_usbhub_supply_off(void) { return 0; }
 
 static enum arb_owner owner;
 static unsigned stage, changes;
@@ -559,7 +561,7 @@ void nspire_arb_frame(void)
 
   nspire_arb_tick();
   nspire_usbpad_frame_point();   /* PAD4: the come-up's OS time in one go, its restart (the glue) */
-  if (owner != ARB_WAIT || nspire_usbport_state() != PORT_HOST_END)
+  if (owner != ARB_WAIT || nspire_usbport_state() != PORT_HOST_END || nspire_usbhub_supply_off())
     return;
   /* Hub: no stage is the hub's (they are one device's try on the port's
    * lines: its restarts, "Starting the USB device...", the last resort's

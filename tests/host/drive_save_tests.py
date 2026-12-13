@@ -777,6 +777,30 @@ def test_other_game():
     fsck(img, "other game")
 
 
+def test_delete():
+    """A state deleted from the drive's tiles (Saves on: USB drive: the paused menu's SAVES are the drive's; D asks, No picked):
+    No keeps it; Delete takes its file off the drive's /gpsp/states, the other state and the calculator's stay
+    (2026-11-24: "states" in nspire_drive_saves.c's path for it made into anything else was caught by nothing)."""
+    img = image_copy("delete")
+    cfg = config()
+    cfg[59] = 0                  # no state saved at the quit: the drive's slots stay as the test leaves them
+    a = run("usbsave-delete-a", START + "press S\nwait 1\npress S\nwait 1\n" + MENU + QUIT, img, files={"gpsp.cfg.tns": cfg})
+    before = drive_names(img, "/gpsp/states")
+    h.check(before == ["Game.gba0.svs", "Game.gba1.svs"], "delete: two states on the drive to begin with: %s" % before)
+    pick = MENU + h.saves_tile(0) + "wait 0.4\npress D\nwait 0.6\n"
+    b = run("usbsave-delete-b", START + pick + "shot asked\npress enter\nwait 0.8\n" + LEAVE_MANAGER + QUIT, img, reuse=a)
+    h.check(b.notes["asked"]["ui"] == "dialog:0", "delete: D on the drive's newest state asks first, No picked: %s" % b.notes["asked"]["ui"])
+    h.check(drive_names(img, "/gpsp/states") == before, "delete: No keeps it: %s" % drive_names(img, "/gpsp/states"))
+    c = run("usbsave-delete-c", START + pick + "press right\npress enter\nwait 1\nshot deleted\n" + LEAVE_MANAGER + QUIT, img, reuse=b)
+    names = drive_names(img, "/gpsp/states")
+    h.check(names == ["Game.gba0.svs"], "delete: Delete: the newest state's file is gone from the drive, the other kept: %s" % names)
+    h.check(calc_states(c) == calc_states(a) == ["Game.gba0.svs.tns", "Game.gba1.svs.tns"],
+            "delete: the calculator's states are not touched: %s" % calc_states(c))
+    h.check(not [t for t in toasts(c) if t.startswith("Couldn't")], "delete: nothing failed: %s" % toasts(c))
+    fsck(img, "delete")
+    return [b.shot("asked"), c.shot("deleted")]
+
+
 def test_off():
     """Saves on: Calculator (as every calculator has it): a drive that is in is
     not written, whatever is saved on the calculator's tab or by the keys."""
@@ -1029,6 +1053,10 @@ def test_cheats_drive_refused():
     before = digest(img)
     r = cht_run("usbcht-protected", START + MENU + CHEATS_PAGE + "shot before\npress enter\nwait 0.3\nshot flipped\npress esc\nwait 0.8\n"
                 "press enter\nwait 0.5\nshot reopened\n" + QUIT, img, env={"USBMS_FAKE_PROTECT": "1"})
+    # (2026-12-12: on the Cheats page each time: the walk ended on More until a protected drive's file was read)
+    h.check(all(r.notes[n]["ui"].startswith("cheats:") for n in ("before", "flipped", "reopened")),
+            "cheats protected: the page is the Cheats page, the file read from the write-protected drive: %s" %
+            [r.notes[n]["ui"] for n in ("before", "flipped", "reopened")])
     h.check(r.shot("before").pixels[:60 * 960] != r.shot("flipped").pixels[:60 * 960] and
             r.shot("reopened").pixels[:60 * 960] == r.shot("flipped").pixels[:60 * 960],
             "cheats protected: the flip works for the running game")
@@ -1049,12 +1077,14 @@ def test_cheats_drive_refused():
     os.remove(filler)
     r2 = cht_run("usbcht-full", START + MENU + CHEATS_PAGE + "shot before\npress enter\nwait 0.3\nshot flipped\npress esc\nwait 0.8\n"
                  "press enter\nwait 0.5\nshot reopened\n" + QUIT, full)
+    h.check(all(r2.notes[n]["ui"].startswith("cheats:") for n in ("before", "flipped", "reopened")),
+            "cheats full: the page is the Cheats page: %s" % [r2.notes[n]["ui"] for n in ("before", "flipped", "reopened")])
     h.check(r2.shot("before").pixels[:60 * 960] != r2.shot("flipped").pixels[:60 * 960] and
             r2.shot("reopened").pixels[:60 * 960] == r2.shot("flipped").pixels[:60 * 960], "cheats full: the flip works for the running game")
     fsck(full, "cheats full")
 
 
-TESTS = [test_margin, test_needs_memory, test_memory, test_tabs, test_setting, test_frames, test_autosave, test_copy, test_manager, test_save_file, test_pulled, test_refused, test_usb_game, test_drive_leftovers, test_other_game, test_off, test_older_state, test_hidden_tile, test_other_game_copy, test_cheats_found, test_cheats_drive_later, test_cheats_write_back, test_cheats_drive_pulled, test_cheats_drive_refused, test_hub_restart, test_hub_dead_quit]
+TESTS = [test_margin, test_needs_memory, test_memory, test_tabs, test_setting, test_frames, test_autosave, test_copy, test_manager, test_save_file, test_pulled, test_refused, test_usb_game, test_drive_leftovers, test_other_game, test_delete, test_off, test_older_state, test_hidden_tile, test_other_game_copy, test_cheats_found, test_cheats_drive_later, test_cheats_write_back, test_cheats_drive_pulled, test_cheats_drive_refused, test_hub_restart, test_hub_dead_quit]
 
 def main():
     global IMAGE, KIND, ONLY

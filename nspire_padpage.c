@@ -5,6 +5,7 @@
  * from the menus' kit (nspire_ui.h); expected to be restyled when the new
  * menus are merged.
  *
+ * S: swap the controller's A and B (nspire_keys.h nspire_pad_swap_ab; its state is the line over the band).
  * enter: restart the port's bus power (the arbiter's power cycle, by hand);
  * right: let the OS run until its host controller runs, 30 s at most (does
  * it start with time alone? R4: R9F's and r5's came up after +1280 and +1362
@@ -68,6 +69,12 @@ static const char *top_words(enum pad_verdict v)
 /* (r19-usb) what the list view shows in words: its empty sentence and the one under the list (the tests) */
 static char said_now[300];
 
+/* The swap's line, over the band: what a controller's A and B do now (the setting itself: nspire_keys.h). */
+static const char *swap_line(void)
+{
+  return nspire_pad_swap_ab ? "A and B: swapped" : "A and B: as marked";
+}
+
 /* The PC tests read the page from pad.txt, each time it says something new (either view). */
 static void host_note(const struct pad_status *s, enum pad_verdict v, const char *note)
 {
@@ -86,6 +93,8 @@ static void host_note(const struct pad_status *s, enum pad_verdict v, const char
       n += (unsigned)snprintf(text + n, sizeof(text) - n, " note: %s", note && note[0] ? note : "-");
     if (n < sizeof(text))
       n += (unsigned)snprintf(text + n, sizeof(text) - n, " | top: %s", top_words(v));
+    if (n < sizeof(text))
+      n += (unsigned)snprintf(text + n, sizeof(text) - n, " | swap: %s", swap_line());
     if (n < sizeof(text) && nspire_bt_glue_status())
       n += (unsigned)snprintf(text + n, sizeof(text) - n, " | bt: %s", nspire_bt_glue_status());
     if (n < sizeof(text) && said_now[0])
@@ -153,7 +162,10 @@ static void draw_details(const struct pad_status *s, enum pad_verdict v, const c
       word++;
     }
   ui_wrap(LABEL_X, UI_HELP_BASE - 26, 13, RIGHT - LABEL_X, 3, raw, &ui_font_small, UI_MUTED);
-  ui_footer(keys, 3);
+  if (v == PV_DOCK_POWER_OFF)
+    ui_footer(keys + 2, 2);
+  else
+    ui_footer(keys, 3);
   snprintf(ui_shown, sizeof(ui_shown), "controller:%s", nspire_padstatus_name(v));
   ui_present();
   said_now[0] = 0;
@@ -171,7 +183,7 @@ static void draw_details(const struct pad_status *s, enum pad_verdict v, const c
 static struct ui_list_page_view p;   /* the page as last drawn */
 static void draw(const struct pad_status *s, enum pad_verdict v, const char *note)
 {
-  static const char *const keys[] = { "!enter", "Restart USB", "D", "Details", NULL };
+  static const char *const keys[] = { "!enter", "Restart USB", "D", "Details", "S", "Swap A B", NULL };
   const char *top = top_words(v);
   char hub_words[240];
   int n = 0, sentence, end, k;
@@ -228,6 +240,13 @@ static void draw(const struct pad_status *s, enum pad_verdict v, const char *not
   /* what to do, when the port asks something: under the list, in plain words, once it has stopped changing */
   sentence = v != PV_WORKING && v != PV_NOTHING && v != PV_UNREADABLE && v != PV_LINKED && strcmp(top, PADSTATUS_CHECKING) &&
              (u64)(nspire_ticks() - top_at) * 1000 >= (u64)PADSTATUS_STABLE_MS * NSPIRE_TICK_HZ;
+  /* (r19-usb) more asked of the hub than it can pass on: THE sentence, whatever else is so (a controller on it
+   * working too: nothing is refused) */
+  if (nspire_usbhub_power_words())
+  {
+    top = nspire_usbhub_power_words();
+    sentence = 1;
+  }
   /* (r19's screenshots: with no controller the port's own sentence is THE sentence: under "No
    * controller. Plug one into the USB port" it read as two instructions, the first one wrong for the case) */
   if (sentence && !n && nspire_drive_state() < DRIVE_ATTACHED)
@@ -235,17 +254,18 @@ static void draw(const struct pad_status *s, enum pad_verdict v, const char *not
     p.empty = top;
     sentence = 0;
   }
-  p.keys = keys;
+  p.keys = v == PV_DOCK_POWER_OFF ? keys + 2 : keys;
   ui_defer_present = 1;
   end = ui_list_page_draw(&p);
   ui_defer_present = 0;
   if (!n)
     end = UI_TOP + 3 * UI_LINE_H;   /* (under the sentence above) */
-  if (sentence && nspire_drive_state() < DRIVE_ATTACHED && (UI_FOOT_Y - 4 - end) / UI_LINE_H > 0)
-    ui_wrap(UI_MARGIN, end + UI_LINE_H + UI_LINE_BASE, UI_LINE_H, RIGHT - LABEL_X, (UI_FOOT_Y - 4 - end) / UI_LINE_H - 1,
+  if (sentence && nspire_drive_state() < DRIVE_ATTACHED && (UI_FOOT_Y - 4 - end) / UI_LINE_H > 1)
+    ui_wrap(UI_MARGIN, end + UI_LINE_H + UI_LINE_BASE, UI_LINE_H, RIGHT - LABEL_X, (UI_FOOT_Y - 4 - end) / UI_LINE_H - 2,
             top, &ui_font_small, UI_TEXT);
   else
     sentence = 0;
+  ui_text(UI_MARGIN, UI_HELP_BASE - 8, swap_line(), &ui_font_small, UI_MUTED);   /* (the last line over the band, clear of it) */
   snprintf(said_now, sizeof(said_now), "%s%s%s", p.empty && !n ? p.empty : "", p.empty && !n && sentence ? " / " : "",
            sentence ? top : "");
   snprintf(ui_shown, sizeof(ui_shown), "controller:%s", nspire_padstatus_name(v));
@@ -319,7 +339,7 @@ void nspire_controller_page(void)
   enum pad_verdict v;
   char note[64] = "";
   u32 drawn = 0;
-  static const unsigned char own_keys[] = { KEY_D, 0 };
+  static const unsigned char own_keys[] = { KEY_D, KEY_S, 0 };
   const unsigned char *menu_keys = nspire_gui_own_keys;
   int first = 1, details = 0;
 
@@ -353,12 +373,18 @@ void nspire_controller_page(void)
       details = 0;   /* esc in Details: back to the page */
       first = 1;
     }
+    else if (!details && key_pressed(KEY_S))
+    {
+      nspire_pad_swap_ab = !nspire_pad_swap_ab;
+      note[0] = 0;
+      first = 1;
+    }
     else if (!details && key_pressed(KEY_D))
     {
       details = 1;
       first = 1;
     }
-    else if (a == CURSOR_SELECT)
+    else if (a == CURSOR_SELECT && !nspire_usbhub_supply_off())
     {
       int r;
       if (details)

@@ -631,6 +631,49 @@ static void test_config_versions(void)
         key_bindings[ACTION_BRIGHTER][1].with == KEY_SHIFT && key_bindings[ACTION_DIMMER][0].key == KEY_7,
         "brightness keys kept");
   CHECK(key_bindings[ACTION_RESTART][0].key == 0 && key_bindings[ACTION_A][0].key == KEY_DEL, "others kept");
+  /* Settings > Controller's A and B swap: word 69 bit 9, off in files that lack it */
+  CHECK(keys_pad_face(KEY_PAD_A) == KEY_PAD_A && keys_pad_face(KEY_PAD_B) == KEY_PAD_B, "swap off: the faces as marked");
+  nspire_pad_swap_ab = 1;
+  CHECK(keys_pad_face(KEY_PAD_A) == KEY_PAD_B && keys_pad_face(KEY_PAD_B) == KEY_PAD_A &&
+        keys_pad_face(KEY_PAD_L1) == KEY_PAD_L1 && keys_pad_face(KEY_DEL) == KEY_DEL, "swap on: only A and B change");
+  CHECK(nspire_config_save() == 0, "save with the swap");
+  nspire_pad_swap_ab = 0;
+  CHECK(nspire_config_load() == 0 && nspire_pad_swap_ab == 1, "the swap is kept: %d", nspire_pad_swap_ab);
+  nspire_pad_swap_ab = 0;
+  CHECK(nspire_config_save() == 0, "save without it");
+  nspire_pad_swap_ab = 1;
+  CHECK(nspire_config_load() == 0 && nspire_pad_swap_ab == 0, "off is kept off: %d", nspire_pad_swap_ab);
+  nspire_pad_swap_ab = 1;
+  memset(o, 0, sizeof(o));
+  o[37] = 0x314C4F51u;   /* a file of an older build has no such bit */
+  write_words(path, o, 72);
+  CHECK(nspire_config_load() == 0 && nspire_pad_swap_ab == 0, "an older file: no swap: %d", nspire_pad_swap_ab);
+  nspire_brightness = 20;
+  CHECK(nspire_config_save() == 0, "save 20");
+  nspire_brightness = 0;
+  CHECK(nspire_config_load() == 0 && nspire_brightness == 20, "brightness 20/20 kept: %u", nspire_brightness);
+  {
+    /* a file of an older build: its word 63 is a level of ten, no mark */
+    u32 w[82];
+    static const u32 old_level[] = { 0, 1, 5, 10 }, expect[] = { 0, 2, 10, 20 };
+    int k;
+    FILE *rf = fopen(path, "rb");
+    memset(w, 0, sizeof(w));
+    if (rf)
+    {
+      if (fread(w, 4, 82, rf) != 82)
+        w[0] = w[0];
+      fclose(rf);
+    }
+    for (k = 0; k < 4; k++)
+    {
+      w[63] = old_level[k];
+      write_words(path, w, 82);
+      nspire_brightness = 99;
+      CHECK(nspire_config_load() == 0 && nspire_brightness == expect[k], "old brightness %u reads as %u (got %u)",
+            old_level[k], expect[k], nspire_brightness);
+    }
+  }
 
   /* The first QoL build's file: its unscaled picture becomes the 320x214
    * one, its CPU speeds (normal, 432, 456, 480) move to today's list, and
@@ -1019,8 +1062,13 @@ static void test_brightness(void)
       CHECK(nspire_brightness_value(level) < nspire_brightness_value(level - 1), "level %u brighter", level);
   }
   CHECK(nspire_brightness_level(255) == 1 && nspire_brightness_level(0) == BRIGHTNESS_LEVELS &&
-        nspire_brightness_level(120) == 5 && nspire_brightness_level(13) == 9 && nspire_brightness_level(12) == 10,
+        nspire_brightness_level(120) == 10 && nspire_brightness_level(13) == 19 && nspire_brightness_level(12) == 19,
         "nearest levels");
+  CHECK(BRIGHTNESS_LEVELS == 20 && nspire_brightness_value(2) == 213 && nspire_brightness_value(19) == 11,
+        "twenty levels, evenly spaced between 225 and 0");
+  CHECK(nspire_brightness_from_ten(0) == 0 && nspire_brightness_from_ten(1) == 2 &&
+        nspire_brightness_from_ten(7) == 14 && nspire_brightness_from_ten(10) == 20 &&
+        nspire_brightness_from_ten(11) == 0, "an old level of ten is twice that");
   /* An older CX: 0x11A dimmest to 0x1CE brightest, higher brighter. */
   CHECK(nspire_brightness_cx_value(1) == 0x11A && nspire_brightness_cx_value(BRIGHTNESS_LEVELS) == 0x1CE,
         "the CX's range: 0x11a dimmest, 0x1ce brightest");
@@ -1030,7 +1078,7 @@ static void test_brightness(void)
     if (level > 1)
       CHECK(nspire_brightness_cx_value(level) > nspire_brightness_cx_value(level - 1), "CX level %u brighter", level);
   }
-  CHECK(nspire_brightness_cx_level(0x174) == 6 && nspire_brightness_cx_level(0x101) == 1 &&
+  CHECK(nspire_brightness_cx_level(0x174) == 11 && nspire_brightness_cx_level(0x101) == 1 &&
         nspire_brightness_cx_level(0x1D0) == BRIGHTNESS_LEVELS, "CX nearest levels");
 
   /* Setting 0 leaves the calculator's own alone. */
@@ -1044,12 +1092,12 @@ static void test_brightness(void)
 
   /* The hotkeys start from the level nearest the calculator's. */
   nspire_brightness_step(1);
-  CHECK(nspire_brightness == 6 && unit_backlight == 100 && !strcmp(unit_osd_message, "Brightness 6/10"),
+  CHECK(nspire_brightness == 11 && unit_backlight == 106 && !strcmp(unit_osd_message, "Brightness 11/20"),
         "one up: level %u, %u, \"%s\"", nspire_brightness, unit_backlight, unit_osd_message);
   for (i = 0; i < 12; i++)
     nspire_brightness_step(1);
-  CHECK(nspire_brightness == 10 && unit_backlight == 0, "stops at the brightest");
-  for (i = 0; i < 12; i++)
+  CHECK(nspire_brightness == 20 && unit_backlight == 0, "stops at the brightest");
+  for (i = 0; i < 25; i++)
     nspire_brightness_step(-1);
   CHECK(nspire_brightness == 1 && unit_backlight == 225, "stops at the darkest");
   nspire_brightness = 0;
@@ -1061,6 +1109,35 @@ static void test_brightness(void)
   nspire_brightness = 99;
   nspire_brightness_apply();
   CHECK(nspire_brightness == 0 && unit_backlight == 120, "a bad setting is the calculator's own");
+  /* (2026-12-04, later: "the brightness goes up and down") a level of gpSP's whose register something else wrote
+   * (the OS's power handling, in the time gpSP gives it) is put back within 250 ms and counted; the calculator's
+   * own setting (0) is never watched */
+  {
+    extern u32 unit_ticks;
+    u32 before = nspire_brightness_watch_changes();
+    nspire_brightness = 8;
+    nspire_brightness_apply();
+    unit_ticks += NSPIRE_TICK_HZ;
+    nspire_brightness_watch();
+    CHECK(nspire_brightness_watch_changes() == before && unit_backlight == nspire_brightness_value(8),
+          "the watch leaves gpSP's own value alone");
+    unit_backlight = 200;                 /* (dimmed by something else) */
+    unit_ticks += NSPIRE_TICK_HZ / 100;   /* (10 ms after the last look: not yet) */
+    nspire_brightness_watch();
+    CHECK(unit_backlight == 200, "not looked at within 250 ms");
+    unit_ticks += NSPIRE_TICK_HZ / 2;
+    nspire_brightness_watch();
+    CHECK(unit_backlight == nspire_brightness_value(8) && nspire_brightness_watch_changes() == before + 1,
+          "put back and counted: %u, %u", unit_backlight, (unsigned)nspire_brightness_watch_changes());
+    nspire_brightness = 0;
+    nspire_brightness_apply();
+    unit_backlight = 200;
+    unit_ticks += NSPIRE_TICK_HZ;
+    nspire_brightness_watch();
+    CHECK(unit_backlight == 200 && nspire_brightness_watch_changes() == before + 1,
+          "the calculator's own setting: the OS's to change");
+    unit_backlight = 120;
+  }
   nspire_brightness = 8;
   nspire_brightness_apply();
   nspire_brightness_restore();
@@ -1515,6 +1592,13 @@ static void test_usb_cycle(void)
   r = nspire_usb_reenumerate_real(1);
   CHECK(r == -2 && uc_writes == 0 && unit_os_sleeps == 0, "power cycle: refused when the timer doesn't run (%d, %d writes, "
         "%ld OS sleeps)", r, uc_writes, unit_os_sleeps);
+  /* The dock lost supply while the OS requested a bus drop. Even a stale
+   * connected bit must not turn this into a software power restart. */
+  uc_setup(2);
+  uc_otgcsr = 0x00060024u;
+  r = nspire_usb_reenumerate_real(1);
+  CHECK(r < 0 && uc_writes == 0 && unit_os_sleeps == 0,
+        "the OS cut VBUS while PORTSC still shows a device: no power request (%d, %d writes)", r, uc_writes);
   /* Ticks that stand still anyway: the power still goes back, the waits
    * bounded by OS sleeps (300/10 + 4 and 500/10 + 4). */
   uc_setup(2);
@@ -3644,6 +3728,16 @@ static void test_bind_model(void)
   b.key = KEY_PAD_A;
   CHECK(bind_owner(b, 1, ACTION_TURBO_A) == ACTION_A, "the right button is A's: asked about");
   keys_set_defaults(key_bindings);
+  /* swapped (Settings > Controller): A's default is the bottom one, B's the right one */
+  nspire_pad_swap_ab = 1;
+  CHECK(bind_shown(ACTION_A, 1, shown) == 1 && shown[0].key == KEY_PAD_B && bind_shown(ACTION_B, 1, shown) == 1 &&
+        shown[0].key == KEY_PAD_A, "pad view, swapped: A the bottom button, B the right one");
+  b.key = KEY_PAD_Y;   /* A bound by hand: B keeps its (swapped) default, A's is gone */
+  bind_set(ACTION_A, b, 1);
+  CHECK(bind_shown(ACTION_A, 1, shown) == 1 && shown[0].key == KEY_PAD_Y && bind_shown(ACTION_B, 1, shown) == 1 &&
+        shown[0].key == KEY_PAD_A, "pad view, swapped, A by hand: the hand-made one is as bound");
+  nspire_pad_swap_ab = 0;
+  keys_set_defaults(key_bindings);
 
   /* R10b: each family's own names for the same positions (the defaults are
    * by position on every pad: A the right face button, B the bottom one) */
@@ -5278,6 +5372,7 @@ static void test_r11w_messages(void)
     "This controller isn't supported", "Controller needs more power: try a powered hub",
     "Plug the controller in again", "Controller connected (DualShock 4)", "Controller disconnected",
     "USB device in: connecting...", "Starting the USB device...", "Volume 100%", "USB drive removed; game is in memory",
+    PADSTATUS_HUBPOWER_TOAST, PADSTATUS_DOCK_OFF_TOAST,
   };
   static const char *const tech[] = { "PORTSC", "USBCMD", "driver", "OS USB", "host controller", "enumerat", "OTGCSR" };
   struct osd_line l;
@@ -5288,7 +5383,8 @@ static void test_r11w_messages(void)
           "messages: \"%s\": %u characters, %d px (<= 50, fits the chip)", toasts[i], (unsigned)strlen(toasts[i]),
           ui_text_width(toasts[i], &ui_font_osd));
   /* the kinds */
-  CHECK(nspire_osd_kind(PADSTATUS_TOAST_TEXT) == OSD_ACTION && nspire_osd_kind(ARB_REPLUG_TEXT) == OSD_ACTION &&
+  CHECK(nspire_osd_kind(PADSTATUS_TOAST_TEXT) == OSD_ACTION && nspire_osd_kind(PADSTATUS_DOCK_OFF_TOAST) == OSD_ACTION &&
+        nspire_osd_kind(ARB_REPLUG_TEXT) == OSD_ACTION &&
         nspire_osd_kind("The link cable keeps resetting: swap its ends") == OSD_ACTION &&
         nspire_osd_kind("Controller stopped. Plug it in again.") == OSD_ACTION,
         "messages: the ones that ask something are ACTION");
@@ -5333,6 +5429,18 @@ static void test_r11w_messages(void)
   osd_line_post(&l, "Saved to slot 1", 0);
   osd_line_withdraw(&l, ARB_REPLUG_TEXT);
   CHECK(!osd_line_visible(&l, 5100), "messages: one waiting longer than 5 s is dropped");
+  /* (r19-usb) more asked of a hub than it can pass on: the toast (in the list above), the Controller page's
+   * sentence in its two lines, plain, the Bluetooth page's line on its band */
+  CHECK(ui_wrap_lines(UI_W - 24, 2, PADSTATUS_HUBPOWER_TEXT, &ui_font_small_strong) <= 2,
+        "page top: the hub's power sentence: two lines at most");
+  CHECK(ui_wrap_lines(UI_W - 24, 2, PADSTATUS_DEV_POWER, &ui_font_small_strong) <= 2 &&
+        ui_wrap_lines(UI_W - 24, 2, PADSTATUS_DEV_DROPPED, &ui_font_small_strong) <= 2,
+        "page top: a refused or dropped controller's sentence: two lines at most");
+  for (k = 0; k < sizeof(tech) / sizeof(tech[0]); k++)
+    CHECK(!strstr(PADSTATUS_HUBPOWER_TEXT, tech[k]) && !strstr(PADSTATUS_HUBPOWER_TOAST, tech[k]),
+          "the hub's power words: no technical word (%s)", tech[k]);
+  CHECK(ui_label_width(PADSTATUS_HUBPOWER_BT) <= UI_W - 2 * UI_MARGIN, "the Bluetooth page's hub line fits its band (%d px)",
+        ui_label_width(PADSTATUS_HUBPOWER_BT));
   /* the Controller page's top: two lines, plain */
   for (i = 0; i < PV_COUNT; i++)
   {

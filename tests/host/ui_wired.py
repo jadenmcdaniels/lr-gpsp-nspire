@@ -22,7 +22,7 @@ import time
 import zipfile
 import zlib
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.realpath(__file__))   # (the real path: gpsp-host names its folders by it)
 sys.path.insert(0, HERE)
 import host_tests as H   # noqa: E402
 import r19nav as N   # noqa: E402
@@ -171,8 +171,13 @@ def audit(src, name, battery=False):
                 if not ((x0, x1) in PLATES and (y0 - 36) % 45 == 0):
                     bad.append("a plate %s isn't a settings tile's on the grid (29 high, rows 36 + 45k, x as wide as one "
                                "of PLATES)" % (where,))
+            elif h == FILL_BLOCK:
+                if not ((x0, x1) in PLATES and y0 in FILL_ROWS):
+                    bad.append("a plate %s isn't a three-row page's tile (52 high, rows 36 / 100 / 164, x as wide as "
+                               "one of PLATES)" % (where,))
             else:
-                bad.append("a block %s is neither a line's (18 high) nor a tile's plate (29 high)" % (where,))
+                bad.append("a block %s is neither a line's (18 high) nor a tile's plate (29 high, or 52 on a page of "
+                           "three rows)" % (where,))
     if any(px(315, y) == ACCENT and px(316, y) == ACCENT for y in range(36, 222)):
         bad.append("a scroll bar touches the picked line's block (the block ends at x 315, the bar starts at 316: the "
                    "grids' bars start at 317)")
@@ -269,13 +274,15 @@ def audit(src, name, battery=False):
     # lines (or its name alone) are centred in its column (the tile's centre 8 + 104c + 48, +-5), the words of two
     # neighbours don't touch (2 px of ground between), and More (one screenful) has no scroll bar
     if is_tiles(name):
-        for r_ in range(4):
-            y0 = 36 + 45 * r_
+        tops, high = tile_rows(px)
+        if name in FILL_SCREENS and high != FILL_BLOCK:
+            bad.append("Settings' nine tiles don't fill the screen (three rows 52 high from rows 36 / 100 / 164)")
+        for r_, y0 in enumerate(tops):
             cols = []
             for c in range(3):
                 x0, x1 = 4 + 104 * c, 107 + 104 * c
-                picked = px(x0, y0) == ACCENT and px(x0, y0 + 28) == ACCENT
-                xs = [x for y in range(y0, y0 + 29) for x in range(x0, x1 + 1)
+                picked = px(x0, y0) == ACCENT and px(x0, y0 + high - 1) == ACCENT
+                xs = [x for y in range(y0, y0 + high) for x in range(x0, x1 + 1)
                       if (min(px(x, y)) > 200 if picked else px(x, y) != BG)]
                 if not xs:
                     cols.append(None)
@@ -311,6 +318,23 @@ def audit(src, name, battery=False):
             bad.append("the battery's text doesn't end at the band's right end (x 312): ends at %s" %
                        (max(xs) if xs else None))
     return bad
+
+
+# (2026-12-12, "make the 9 setting options fill screen") a settings page of three rows spreads them over the four's
+# room: rows 36 / 100 / 164, each 52 high (UI_TILE_PITCH_FILL 64, UI_TILE_BLOCK_FILL 52)
+FILL_BLOCK = 52
+FILL_ROWS = (36, 100, 164)
+FILL_SCREENS = ("no_game_settings",)
+
+
+def tile_rows(px):
+    """A tiles page's rows: (their tops, their height), the four rows' grid or the three rows' that fill the
+    screen, whichever has all the ink between rows 36 and 216 inside its rows."""
+    ink = set(y for y in range(36, 216) for x in range(0, 316) if px(x, y) != BG)
+    fill = [y for y in ink if not any(t <= y < t + FILL_BLOCK for t in FILL_ROWS)]
+    if all(any(t <= y < t + FILL_BLOCK for y in ink) for t in FILL_ROWS) and not fill:
+        return FILL_ROWS, FILL_BLOCK
+    return tuple(36 + 45 * r for r in range(4)), 29
 
 
 TILE_SCREENS = ("settings_word", "settings_volume", "settings_brightness", "settings_size", "settings_fps",
@@ -764,7 +788,7 @@ quit
 def scene_controller():
     """Settings > Controller (r19, the reference first findings): one list, a line a connected controller (its name left,
     USB or BLUETOOTH right); none: one sentence; a sentence under the list for what the port asks (after 2 s); D opens
-    Details; the band "ENTER RESTART USB  D DETAILS"."""
+    Details; S swaps A and B (the line over the band says which); the band "ENTER RESTART USB  D DETAILS  S SWAP A B"."""
     game = ("Pokemon - Emerald Version (USA, Europe)",)
     to = "press menu\nwait 0.5\n" + N.settings_tile("controller") + "press enter\nwait 0.8\n"
     r = H.Run("w_controller_none", roms=game).run("battery 82\nwait 1\npress enter\nwait 2\n" + to + "wait 2.5\nshot none\nquit\n")
@@ -775,6 +799,19 @@ def scene_controller():
     keep(r, "details", "settings_controller_details", battery=True)
     H.check(r.notes["usb"]["ui"].startswith("controller:") and r.notes["details"]["ui"].startswith("controller"),
             "controller: the list and Details report controller:<state>: %s %s" % (r.notes["usb"]["ui"], r.notes["details"]["ui"]))
+    # r19: S swaps the controller's A and B: the line over the band says so (and the same with no controller)
+    r = H.Run("w_controller_swap", roms=game).run("battery 82\nwait 1\npress enter\nwait 2\npad in xinput\nwait 1.5\n" + to +
+                                                  "wait 2.5\npress S\nwait 0.8\nshot swapped\nquit\n")
+    keep(r, "swapped", "settings_controller_swapped", battery=True)
+    said = open(os.path.join(r.out, "pad.txt")).read()
+    H.check("swap: A and B: as marked" in said and "swap: A and B: swapped" in said,
+            "controller: the page's line says as marked, then swapped after S")
+    r = H.Run("w_controller_swap_none", roms=game).run("battery 82\nwait 1\npress enter\nwait 2\n" + to +
+                                                       "wait 2.5\npress S\nwait 0.8\nshot swapped\nquit\n")
+    keep(r, "swapped", "settings_controller_none_swapped", battery=True)
+    r = H.Run("w_controller_swap_sentence", roms=game).run("battery 82\nwait 1\npress enter\nwait 2\npad port 2\nwait 1\n" + to +
+                                                           "wait 3\npress S\nwait 0.8\nshot swapped\nquit\n")
+    keep(r, "swapped", "settings_controller_sentence_swapped", battery=True)
     r = H.Run("w_controller_both", roms=game).run("battery 82\nwait 1\npress enter\nwait 2\npad in xinput\nwait 1.5\nbt dongle in\nwait 1.5\n"
                                                   "bt pad in dualsense DualSense Wireless Controller\nwait 1.5\n" + to + "wait 2.5\nshot both\nquit\n",
                                                   env={"GPSP_HOST_BT": "1"})
@@ -892,6 +929,14 @@ quit
 def scene_controls():
     """Controls: the keys on a drawing of the keypad, setting a key, a key that is taken, Reset; the
     controller's view (a GBA drawn) with its own button names, setting one, a calculator key refused."""
+    # r19: with A and B swapped (Settings > Controller, S) the controller view's A line shows the bottom button
+    sw = H.Run("w_controls_swapped", roms=("Pokemon - Emerald Version (USA, Europe)",)).run(
+        "wait 1\npress enter\nwait 2\npad in xinput\nwait 1.5\npress menu\nwait 0.5\n" + N.settings_tile("controller") +
+        "press enter\nwait 0.6\npress S\nwait 0.5\npress esc\nwait 0.4\n" + "press left\n" *
+        (N.settings_index("controller") - N.settings_index("keys")) + "press enter\nwait 0.5\npress right\nwait 0.4\n" +
+        "press down\n" * 4 + "wait 0.3\nshot a_swapped\npress down\nwait 0.3\nshot b_swapped\nquit\n")
+    keep(sw, "a_swapped", "controls_controller_view_a_swapped")
+    keep(sw, "b_swapped", "controls_controller_view_b_swapped")
     to_controls = ("wait 1\npress enter\nwait 2\npad in xinput\nwait 1.5\npress menu\nwait 0.5\n" +
                    N.settings_tile("keys") + "press enter\nwait 0.5\n")
     r = H.Run("w_controls", roms=("Pokemon - Emerald Version (USA, Europe)",)).run(to_controls + """shot top
@@ -1191,12 +1236,13 @@ def scene_court():
     # each game played and saved: the two with a save go on from it; the others run their opening.
     # (Each game in a calculator of its own, side by side: a game's files are its own, and the games' saves are
     # put together in this one's folder after. The games are the scene's slow part: seconds of play at fast
-    # forward.)
+    # forward, at the calculator's costs: without them a frame took no virtual time, and the fast forward played
+    # each game for an hour or more of its own time: 290 s of CPU for Golden Sun's 16 s.)
     plays = {
         1: "wait 1\n" + H.pick(1) + "wait 4\npress S\nwait 0.8\npress Q\nwait 1.5\nquit\n",
-        2: "wait 1\n%swait 2\npress F\nwait %d\npress F\nwait 1\npress S\nwait 0.8\npress Q\nwait 1.5\nquit\n" % (H.pick(2), 14),
-        3: "wait 1\n%swait 2\npress F\nwait %d\npress F\nwait 1\npress S\nwait 0.8\npress Q\nwait 1.5\nquit\n" % (H.pick(3), 16),
-        4: "wait 1\n%swait 2\npress F\nwait %d\npress F\nwait 1\npress S\nwait 0.8\npress Q\nwait 1.5\nquit\n" % (H.pick(4), 12),
+        2: H.REAL_COSTS + "wait 1\n%swait 2\npress F\nwait %d\npress F\nwait 1\npress S\nwait 0.8\npress Q\nwait 1.5\nquit\n" % (H.pick(2), 14),
+        3: H.REAL_COSTS + "wait 1\n%swait 2\npress F\nwait %d\npress F\nwait 1\npress S\nwait 0.8\npress Q\nwait 1.5\nquit\n" % (H.pick(3), 16),
+        4: H.REAL_COSTS + "wait 1\n%swait 2\npress F\nwait %d\npress F\nwait 1\npress S\nwait 0.8\npress Q\nwait 1.5\nquit\n" % (H.pick(4), 12),
         5: EMERALD_PLAY,
     }
 
@@ -1614,7 +1660,7 @@ press down
 wait 0.3
 shot found_other
 shot long_name
-wait 2.2
+wait 1.2
 shot long_name_scrolling
 press enter
 wait 1.6
@@ -1651,7 +1697,8 @@ shot controller
 quit
 """, env=env)
     # (the driver keeps 31 characters of a name: this one comes cut there, the page ends it with "...", and it fits its
-    # line: nothing to scroll, the two screens are the same; a real scroll is the grid's, game_list_long_name_scrolling)
+    # line: nothing to scroll, the two screens are the same; a real scroll is the grid's, game_list_long_name_scrolling.
+    # 1.5 s picked: a name too long would have run 15 px (ui_scroll_after); both shots in the page's first 5 s search)
     p = lambda n: open(os.path.join(r.out, n + ".ppm"), "rb").read()
     H.check(p("long_name") == p("long_name_scrolling"), "Bluetooth page: a name that fits (cut by the driver, with its "
             "ellipsis) stays still")

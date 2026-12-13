@@ -95,7 +95,7 @@ game: "4 SAVES . 2 H", "NOT PLAYED"; a folder: "FOLDER", or "UP FROM <path>"; a 
 RESUME: the game's name; SAVE: "TO SLOT 5"); at its right, before the battery, the one or two keys a player
 needs there (the key bold, what it does regular): a game "S SAVES"; a state "S SAVE  D DELETE" (with a drive
 in, "TAB USB DRIVE" too); on a game's saves page "D DELETE  M MARK". enter is never said, and V, tab, C, U, T
-work without being said (the README lists them). What just happened takes the whole band instead ("DELETED 1
+work without being said (docs/details.md lists them). What just happened takes the whole band instead ("DELETED 1
 (13 KB).", "SLOT 3 IS EMPTY.").
 Elsewhere the band is: what just happened, else the picked setting's one sentence, else the keys.
 The battery ("82%") is the band's right end on every screen.
@@ -119,12 +119,23 @@ MORE, ABOUT) is its name alone, in the tile's middle (no arrow after it). Three 
     a range (more than four values)     enter puts the value between < >, left/right change it (stopping at the
                                         ends), enter keeps it, esc puts it back
 SETTINGS, in order (a tile in brackets is shown only when it applies):
-    Volume (0/20-20/20, range; the band says what plays the sound) · Brightness (System, 1/10-10/10, range) ·
+    Volume (0/20-20/20, range; the band says what plays the sound) · Brightness (System, 1/20-20/20, range) ·
     Screen size (Original/Fit/Stretch; the band says what the picked one is: "THE GBA'S OWN PIXELS, WITH A
     BORDER." / "FILLS THE WIDTH. BARS ABOVE AND BELOW." / "FILLS THE SCREEN. A LITTLE TALLER.") · FPS counter
     (Off/On/Detailed) · Autosave (Off, 30 s ... 30 min, range) ·
     Keys · Controller · [Bluetooth] · [Link: its value the link's state (No cable/Ready/Waiting/Linked or
     Player N/Swap ends/Controller in), enter links or unlinks] · [Cheats: N codes] · More
+BRIGHTNESS is twenty steps (r19, 2026-11-24): SYSTEM (gpSP leaves the backlight alone), then 1/20 (the dimmest) to
+20/20 (the brightest), the same ends as the ten steps had and evenly spaced between them (CX II register 225 to
+0; older CX 0x11A to 0x1CE). The Brightness up and Brightness down hotkeys (+ and - as they come) move one of the
+twenty a press, from the step nearest the calculator's own when the setting is SYSTEM, and stop at the ends; the
+toast says "BRIGHTNESS 14/20". A setting kept by a build with ten steps keeps its brightness: its 1-10 is read as
+2-20 (a 7/10 is a 14/20), in the settings kept inside the program file and in gpsp.cfg alike (word 63: a level
+with BRIGHT20_MARK, 0x20000000, in the new files; a word without the mark is a level of ten). A game's own
+settings do not keep a brightness, so they have nothing to migrate. Tests: frontend_tests.c (the steps, the
+ends, the file's words), host_tests.py test_brightness / test_brightness_20_steps (the hotkeys, the register,
+an old file's 1-10 coming out as 2-20).
+
 MORE, in order:
     Frame skip (Auto/Off; Manual, from an older file, shows until it is changed) · Save to (Same slot/New slot:
     the save key's) · [Autosave to (Same slot/New slot): only with Autosave on] ·
@@ -207,9 +218,31 @@ SETTINGS > BLUETOOTH."). No tiles and no word for the port's state: one list ins
 that flips between states while the port looks for a device.
 When the port asks something of the player (a wrong cable end, no power, a device that isn't a controller) the
 sentence for it is under the list once the state has been the same for two seconds. The band: "ENTER RESTART
-USB  D DETAILS": enter restarts the port's power (what came of it is the header's note), D opens the details
-(the port's registers, for a report; there right gives the OS thirty seconds), esc goes back. ui_shown is
-"controller:<state>" on both.
+USB  D DETAILS  S SWAP A B": enter restarts the port's power (what came of it is the header's note), D opens
+the details (the port's registers, for a report; there right gives the OS thirty seconds), S swaps the
+controller's A and B, esc goes back. ui_shown is "controller:<state>" on both.
+
+A AND B. Pads disagree about which face button is which (Nintendo's A is the right-hand button and its B the
+bottom one; Xbox's A is the bottom one; PlayStation players expect the bottom one to confirm). S on the list
+flips ONE setting, off by default, and the page says which in one line over the band, grey, at the left
+(row 202-210, a row of ground between it and the band): "A AND B: AS MARKED" (the right-hand face button is
+the GBA's A, the bottom one its B: as gpSP always had them) or "A AND B: SWAPPED" (the bottom one is A, the
+right-hand one B). There is no tile for it on Settings and no page of its own; the setting is for all games
+and is kept with the others (word 69, bit 9 of the settings; a file without it is "as marked"). The page's
+other sentences (the port's, under the list) have one line fewer than before, so they end clear of it.
+ - Where: for USB and Bluetooth pads alike, in a game and in the menus (the menus' confirm and back are the
+   GBA's A and B there, so they swap with them: swapped, the bottom button confirms and the right-hand one goes
+   back). Only a controller's two face buttons are touched: its other buttons, the D-pad and the calculator's
+   own keys (del is still A) never change.
+ - With buttons bound by hand (Settings > Keys, controller view): the swap changes only which button is the
+   DEFAULT for A and for B. A button the player bound is never swapped: what they bound it to is what it does,
+   with the swap on or off (a button bound to Start is Start; Pad Y bound to A stays A). A GBA button with a
+   button of its own bound loses its default as before, and the other one keeps its (swapped) default: with
+   A on Pad Y and the swap on, the right-hand button is B and the bottom one does nothing. The Keys screen's
+   controller view shows the default that is in force (its A line, swapped, names the bottom button: an Xbox
+   pad's own "A").
+ - Tests: pad_tests.py test_pad_swap_ab / test_pad_swap_bound, bt_tests.py test_pad_swap_ab; ui_shown is
+   still "controller:<state>"; pad.txt's page line has "swap: A and B: as marked" / "swapped".
 
 8. BLUETOOTH (r19-bt)
 ---------------------

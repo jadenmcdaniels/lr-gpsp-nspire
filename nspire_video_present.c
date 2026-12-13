@@ -301,8 +301,18 @@ static void repack_gba_to_upscale_src(const u16 *frame, u32 pitch)
 
 #define NSPIRE_MIX_PIXELS (GBA_SCREEN_PITCH * GBA_SCREEN_HEIGHT)
 
+/* r19-size: frame mixing (Flicker fix) is off on the calculator whatever a settings file says
+ * (nspire_config_fast, nspire_stubs.c, since r19: its tile is gone), so the calculator's build (the only one
+ * with NSPIRE_PINNED_LAYOUT) leaves it out: its three frames' buffers (mix_prev, mix_out, frame_b: 229 KB of
+ * .bss) and their code. The setting is still read and written as the files have it. The PC build and the
+ * speed model keep it (their tests drive it through settings files; perf's mix=). */
+#if defined(NSPIRE_PINNED_LAYOUT)
+#define MIXING 0
+#else
+#define MIXING nspire_frame_mix_choice
 static u16 mix_prev[NSPIRE_MIX_PIXELS] __attribute__((aligned(32)));
 static u16 mix_out[GBA_SCREEN_WIDTH * GBA_SCREEN_HEIGHT] __attribute__((aligned(4)));
+#endif
 
 /* The blended pictures' interframe blending: the core draws frames into
  * frame_a (its own buffer) and frame_b in turn, and prev_frame is the one
@@ -320,8 +330,10 @@ static u16 mix_out[GBA_SCREEN_WIDTH * GBA_SCREEN_HEIGHT] __attribute__((aligned(
  * a way (nspire_lineio.ld). */
 #define FRAME_B_EXTRA (4096 / sizeof(u16))
 typedef char frame_b_has_the_scratch_line[FRAME_B_EXTRA >= GBA_SCREEN_PITCH ? 1 : -1];
+#if !defined(NSPIRE_PINNED_LAYOUT)
 static u16 frame_b[NSPIRE_MIX_PIXELS + FRAME_B_EXTRA] __attribute__((aligned(32)));
 static u16 *frame_a;
+#endif
 static const u16 *prev_frame;
 
 static int blends_frames_itself(void);
@@ -341,14 +353,16 @@ u32 nspire_blend_gap;
 void nspire_video_mix_reset(void)
 {
   nspire_reuse_pictures_forget();
+#if !defined(NSPIRE_PINNED_LAYOUT)
   memset(mix_prev, 0xFF, sizeof(mix_prev));
+#endif
   prev_frame = NULL;
   last_drawn_valid = 0;
 }
 
 void nspire_video_blend_report(char *text, u32 size)
 {
-  if (!nspire_frame_mix_choice)
+  if (!MIXING)
     snprintf(text, size, "blending off");
   else
     snprintf(text, size, "blending on: %lu pictures blended, %lu with a frame 2 or more before, largest gap %lu",
@@ -358,21 +372,24 @@ void nspire_video_blend_report(char *text, u32 size)
 
 void nspire_video_frame_start(void)
 {
-  if (!gba_screen_pixels || !nspire_frame_mix_choice || !blends_frames_itself())
+  if (!gba_screen_pixels || !MIXING || !blends_frames_itself())
   {
     prev_frame = NULL;
-    if (!nspire_frame_mix_choice || blends_frames_itself())
+    if (!MIXING || blends_frames_itself())
       last_drawn_valid = 0;   /* (mix_frames keeps its own previous frame) */
     return;
   }
+#if !defined(NSPIRE_PINNED_LAYOUT)
   if (!frame_a)
     frame_a = gba_screen_pixels;
   prev_frame = gba_screen_pixels;
   gba_screen_pixels = gba_screen_pixels == frame_b ? frame_a : frame_b;
+#endif
 }
 
 /* Interframe blending: the same 50:50 packed RGB565 mix as libretro's
  * video_post_process_mix(), into mix_out (240 pixels a line). */
+#if !defined(NSPIRE_PINNED_LAYOUT)
 static void mix_frames(void)
 {
   u32 y, x;
@@ -389,11 +406,12 @@ static void mix_frames(void)
     }
   }
 }
+#endif
 
 static void present_portrait(const u16 *frame, u32 pitch)
 {
   u16 *dst = (u16 *)nspire_screen;
-  const u16 *prev = nspire_frame_mix_choice ? prev_frame : NULL;
+  const u16 *prev = MIXING ? prev_frame : NULL;
 
   switch (screen_scale)
   {
@@ -427,7 +445,7 @@ static void present_landscape(const u16 *frame, u32 pitch)
   u16 *dst = (u16 *)nspire_screen;
 
   if (screen_scale == scaled_aspect)
-    nspire_reuse_picture(dst, gba_screen_pixels, nspire_frame_mix_choice ? prev_frame : NULL, 0);
+    nspire_reuse_picture(dst, gba_screen_pixels, MIXING ? prev_frame : NULL, 0);
   else if (frame == gba_screen_pixels && screen_scale == scaled_raw)
     upscale_aspect_raw_from_gba(dst, frame);
   else
@@ -455,7 +473,7 @@ __attribute__((noinline)) void nspire_present_frame(void)
     return;
   /* the frame blended with (F1): prev_frame, or mix_prev for mix_frames */
   nspire_blend_gap = 0;
-  if (nspire_frame_mix_choice && last_drawn_valid && (prev_frame || !blends_frames_itself()))
+  if (MIXING && last_drawn_valid && (prev_frame || !blends_frames_itself()))
   {
     nspire_blend_gap = frame_counter - last_drawn_frame;
     blend_pictures++;
@@ -465,12 +483,14 @@ __attribute__((noinline)) void nspire_present_frame(void)
   }
   last_drawn_frame = frame_counter;
   last_drawn_valid = 1;
-  if (nspire_frame_mix_choice && !blends_frames_itself())
+#if !defined(NSPIRE_PINNED_LAYOUT)
+  if (MIXING && !blends_frames_itself())
   {
     mix_frames();
     frame = mix_out;
     pitch = GBA_SCREEN_WIDTH;
   }
+#endif
   {
     u32 bit = 1u << (nspire_screen_index() % SCREENS);
     if (screens_stale & bit)

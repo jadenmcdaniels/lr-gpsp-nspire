@@ -2864,6 +2864,21 @@ static void test_paths(void)
     CHECK(nspire_file_list_changed(), "a file gone: refresh");
     write_text(path, "save");
     CHECK(!nspire_file_list_changed(), "back again: no refresh");
+    /* (r19-usb-quit) a name renamed onto (a state's replace: the old file
+     * set aside, the new one renamed to the slot's name) is not looked up at
+     * exit: no stat for it (the CX's quit: "7 name(s) looked at", 91 ms) */
+    {
+      char tmp[1400];
+      remove(path);
+      nspire_file_gone(path);
+      snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+      write_text(tmp, "the new save");
+      rename(tmp, path);
+      nspire_file_gone(tmp);
+      nspire_file_back(path);   /* (the calculator's rename tells it: nspire_fswrap.c) */
+      CHECK(!nspire_file_list_changed() && strstr(nspire_file_list_why(), "unchanged: 0 name(s) looked at"),
+            "a name renamed onto: no refresh, not looked up: %s", nspire_file_list_why());
+    }
     remove(saved);
     nspire_file_gone(saved);
     CHECK(!nspire_file_list_changed(), "a state made in this run gone again: no refresh");
@@ -2874,6 +2889,34 @@ static void test_paths(void)
       remove(tmp);
       nspire_file_gone(tmp);
       CHECK(!nspire_file_list_changed(), "a .tmp (not a .tns: the OS never lists it) gone: no refresh");
+    }
+    /* (r19-quiet) the Bluetooth key store's save in its own folder (zgpSP_files/bt): its new copy written (a
+     * file made in this run), the store removed and the copy renamed onto it: the OS's list is as it was (was:
+     * read again at exit, 7.7 s on a CX II); a file gone from there for good: read again */
+    {
+      char bt[700], store[800], fresh[800];
+      path_in_saves(bt, "bt");
+      mkdir(bt, 0755);
+      snprintf(store, sizeof(store), "%s/bt_keys.dat.tns", bt);
+      snprintf(fresh, sizeof(fresh), "%s/bt_keys.dat.new.tns", bt);
+      write_text(store, "keys");
+      nspire_file_list_untouch();
+      nspire_file_list_start();
+      nspire_file_made(fresh);   /* (the fopen wrapper, before the copy is opened to write) */
+      write_text(fresh, "new keys");
+      nspire_file_made(store);   /* (there already: not one made here) */
+      remove(store);
+      nspire_file_gone(store);
+      rename(fresh, store);
+      nspire_file_gone(fresh);
+      nspire_file_back(store);
+      CHECK(!nspire_file_list_changed(), "the key store saved in its folder: no refresh: %s", nspire_file_list_why());
+      remove(store);
+      nspire_file_gone(store);
+      CHECK(nspire_file_list_changed(), "the key store gone for good: refresh: %s", nspire_file_list_why());
+      rmdir(bt);
+      nspire_file_list_untouch();
+      nspire_file_list_start();
     }
     nspire_file_list_touched();
     CHECK(nspire_file_list_changed(), "touched (a move elsewhere): refresh");

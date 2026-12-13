@@ -61,6 +61,8 @@ void host_usb_reg_write(uint32_t addr, uint32_t value);
 #define MISC_PHY_SUSPEND  (1u << 8)
 #define PORTSC_SUSPEND    (1u << 7)
 #define PORTSC_RESET      (1u << 8)
+#define PORTSC_FPR        (1u << 6)            /* force port resume */
+#define RESUME_MS         20                   /* USB 2.0 7.1.7.7: resume signalling at least 20 ms */
 #define FOTG_OTGCSR       (USB_BASE + 0x80)
 #define OTGCSR_A_BUS_REQ  (1u << 4)
 #define OTGCSR_A_BUS_DROP (1u << 5)
@@ -182,6 +184,56 @@ int nspire_usb_phy_wake(void)
   return 1;
 }
 
+/* (r19-usb) A CX II log (492b4be, two runs): a device on the adapter at
+ * gpSP's start, the OS's controller stopped and the port suspended under it
+ * (USBCMD 00080000, PORTSC 0000088d). Its suspend bit stayed through the
+ * device's pull (PORTSC 0000008a), the transceiver's wake, two power
+ * restarts and every later plug: each device reset and enabled by the OS
+ * with the bit still set (PORTSC 0000088d / 0000088f: connected, enabled,
+ * suspended, J), never offered, until the OTG adapter itself came out (the
+ * controller set up anew: the next device enabled without it, offered at
+ * once). r16's log has the OS end such a suspend itself: when its
+ * controller came up by itself the port went 0000088d -> 000004cd (force
+ * port resume, K on the lines) -> 0000000d. So: the port resumed as the OS
+ * does (EHCI 2.3.9, as Linux's fotg210-hcd: force port resume with the
+ * change bits written 0, held RESUME_MS, then cleared; the transceiver's
+ * suspend bit cleared first, the resume signalling goes out through it).
+ * Only a port connected, enabled and suspended, not in a reset, not under
+ * the fast link. 1 resumed (the suspend bit clear after it), 0 it stayed
+ * (or not now), -1 not this controller. The waits spin on gpSP's timer
+ * with a count bound (~25 ms in all). */
+int nspire_usb_port_resume(void)
+{
+  u32 port, misc, misc1, t0, spin, after;
+
+  if (nspire_usb_kind() != 2 || !nspire_os_ready() || nspire_usb_gated() || link_fast_holds())
+    return -1;
+  if (RD(FOTG_OTGCSR) & OTGCSR_DEV_B)
+    return -1;
+  port = RD(FOTG_PORTSC);
+  if ((port & (PORTSC_CCS | PORTSC_PE | PORTSC_SUSPEND)) != (PORTSC_CCS | PORTSC_PE | PORTSC_SUSPEND) ||
+      (port & (PORTSC_RESET | PORTSC_FPR)))
+    return 0;
+  misc = RD(FOTG_MISC);
+  if (misc & MISC_PHY_SUSPEND)
+    WR(FOTG_MISC, misc & ~MISC_PHY_SUSPEND);
+  misc1 = RD(FOTG_MISC);
+  WR(FOTG_PORTSC, (port & ~PORTSC_W1C) | PORTSC_FPR);
+  t0 = nspire_ticks();
+  for (spin = 0; nspire_ticks() - t0 < (u32)(RESUME_MS * NSPIRE_TICK_HZ / 1000 + 1) && spin < 20000000u; spin++)
+    ;
+  WR(FOTG_PORTSC, RD(FOTG_PORTSC) & ~(PORTSC_W1C | PORTSC_FPR));
+  t0 = nspire_ticks();
+  for (spin = 0; (RD(FOTG_PORTSC) & (PORTSC_FPR | PORTSC_SUSPEND)) &&
+                 nspire_ticks() - t0 < (u32)(5 * NSPIRE_TICK_HZ / 1000 + 1) && spin < 5000000u; spin++)
+    ;
+  after = RD(FOTG_PORTSC);
+  nspire_link_log("usb: the port was suspended under a device (PORTSC %08lx USBCMD %08lx, register 40 %08lx -> %08lx): "
+                  "resumed, now PORTSC %08lx", (unsigned long)port, (unsigned long)RD(FOTG_USBCMD), (unsigned long)misc,
+                  (unsigned long)misc1, (unsigned long)after);
+  return (after & PORTSC_SUSPEND) ? 0 : 1;
+}
+
 int nspire_usb_reenumerate(int attempt)
 {
   int kind = nspire_usb_kind(), valid, drop, woke = 0;
@@ -209,6 +261,10 @@ int nspire_usb_reenumerate(int attempt)
      * pull-up on them is a device too; before, it was "nothing to cycle") */
     if ((csr0 & OTGCSR_DEV_B) || !(port0 & (PORTSC_CCS | PORTSC_LINES)))
       return -1;
+    /* TI can cut VBUS before the last device disappears from PORTSC. Let
+     * the OS handle the cutoff even if its previous connection is visible. */
+    if ((csr0 & (OTGCSR_A_VBUS | OTGCSR_A_BUS_DROP | OTGCSR_A_BUS_REQ)) == OTGCSR_A_BUS_DROP)
+      return -2;
     v = RD(FOTG_OTGCSR);
     WR(FOTG_OTGCSR, (v & ~(OTGCSR_A_BUS_DROP | OTGCSR_A_BUS_REQ)) | OTGCSR_A_BUS_DROP);
     wait_for(kind, REENUM_DROP_MS, 0, 0, 0);

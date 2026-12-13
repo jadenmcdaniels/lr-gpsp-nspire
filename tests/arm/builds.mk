@@ -1,7 +1,7 @@
 # run.sh's builds (the tests' own, and the check builds of the same core with
 # other switches: each one a folder of its own), all side by side under one
 # make's jobs:  make -f builds.mk -j N
-# Each build's log is build/built-NAME.log, its exit status build/built-NAME.rc
+# Each build's log is build/built-NAME.log, its exit status build/built-NAME.rc, its seconds build/built-NAME.secs
 # (run.sh reads them); a failed one doesn't stop the others.
 NAMES := main pcword idlecheck linecheck keepcheck keepcheckx ktr ktrn ktr16 ktr16n ktr32 ktr32n ktrx ktrxn
 
@@ -25,6 +25,15 @@ ARGS_ktrxn := BUILD=build/ktrxn KEEP_TRACE=1 RAMPCS=1 ROMCACHE_KB=256 NOKEEP=1 C
 all: $(addprefix built-,$(NAMES))
 .PHONY: all $(addprefix built-,$(NAMES))
 
+# The builds share their objects (objshare.sh): a file that comes out of the preprocessor the same in two builds
+# is compiled once. main first (it compiles every file the others have), the check builds after it, side by
+# side: each compiles only what its switches change (cpu_threaded.c, main.c, perf.c...) and links. SHARE= turns
+# it off.
+SHARE ?= bash $(CURDIR)/objshare.sh
+export OBJSHARE_DIR := $(CURDIR)/build/objshare
+$(addprefix built-,$(filter-out main,$(NAMES))): built-main
+
 $(addprefix built-,$(NAMES)): built-%:
 	@mkdir -p build
-	+@$(MAKE) -s $(ARGS_$*) > build/built-$*.log 2>&1; echo $$? > build/built-$*.rc
+	+@s=$$(date +%s.%N); $(MAKE) -s $(ARGS_$*) SHARE="$(SHARE)" > build/built-$*.log 2>&1; echo $$? > build/built-$*.rc; \
+	  awk -v a="$$s" -v b="$$(date +%s.%N)" 'BEGIN { printf "%.1f\n", b - a }' > build/built-$*.secs

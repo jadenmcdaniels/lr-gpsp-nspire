@@ -90,6 +90,7 @@ u32 nspire_cx_apb_hz(void)
  * speed (host_hw.c host_hw_timer_hz; GPSP_HOST_CPU_TIMING_PPM: off by that). */
 uint32_t host_hw_timer_hz(uint32_t value_reg);
 extern int host_is_cx2;
+int nspire_os_cx2(void) { return host_is_cx2; }   /* (r19-usb: nspire_os.c's) */
 u32 nspire_cx2_timer_hz(u32 value_reg, u32 top)
 {
   (void)top;
@@ -374,12 +375,15 @@ int nspire_os_keypad_keep_off(void)
  * stop() around the driver's shutdown): the OS's keypad handler runs if
  * its line is on, and queues what changed. */
 void host_usbpad_irq_window(void) __attribute__((weak));   /* (2026-11-17) host_usbpad.c: the USB controller's interrupt too */
+void host_bt_irq_window(void) __attribute__((weak));       /* (r19-lat) host_bt.c: the dongle's completions */
 void host_os_irq_window(void)
 {
   if (os_keypad_irq && !handed_back)
     host_os_look_at_keys();
   if (host_usbpad_irq_window)
     host_usbpad_irq_window();
+  if (host_bt_irq_window)
+    host_bt_irq_window();
 }
 
 /* EXIT-R6: GPSP_HOST_OS_LINE_ON=stop: the model's OS turns its keypad line
@@ -500,6 +504,8 @@ void (*nspire_os_wake_hook)(void);
 
 void (*nspire_os_sleep_guard)(void);
 
+void host_usbpad_irq_span(double from, double to) __attribute__((weak));
+void host_bt_irq_span(double from, double to) __attribute__((weak));
 int nspire_os_sleep(void)
 {
   double left;
@@ -526,7 +532,15 @@ int nspire_os_sleep(void)
   /* R12: the OS's USB ticks as it takes them (host_hw.c: its timer's
    * interrupts, or its look at the first timer) at the sleep's start and end */
   host_hw_os_sleep_begin();
-  host_hw_spend(left);
+  {
+    /* (r19-lat) the USB controller's interrupt is taken all through the sleep */
+    double from = host_hw_now();
+    host_hw_spend(left);
+    if (host_usbpad_irq_span)
+      host_usbpad_irq_span(from, host_hw_now());
+    if (host_bt_irq_span)
+      host_bt_irq_span(from, host_hw_now());
+  }
   host_hw_os_sleep_end();
   host_last_wake = host_hw_now();
   host_sleeps++;

@@ -1,8 +1,11 @@
 # tests/gate.sh: the fewest results each part's log may show (checks, pictures, PASS lines); fewer is FAIL
-# (a check removed). Measured on final/r19 before tests/gate.sh; raise them when tests are added.
-host 90940
-ui 220
-drive 3371
+# (a check removed). Raise them when tests are added; never lower them. 2026-11-24 (final/r19-tests2): the
+# counts every gate run there showed (host 92063 with hole_tests and the merged quiet and latency tests, ui 231, drive 3468 with the delete test, audio 15,
+# arm 39, calc 2); libs: tests/libs.sh's three suites.
+host 92063
+ui 231
+drive 3468
 audio 15
-arm 38
+arm 39
 calc 2
+libs 3

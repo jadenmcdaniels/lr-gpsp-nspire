@@ -62,7 +62,7 @@ LDFLAGS := -O3 -flto $(ARM926FLAGS) -ffunction-sections
 LDFLAGS += -Wl,--gc-sections
 # fast17: gpSP's removes and renames tell the OS file list's check
 # (nspire_fswrap.c, nspire_paths.h nspire_file_gone)
-LDFLAGS += -Wl,--wrap=remove,--wrap=rename,--wrap=rmdir
+LDFLAGS += -Wl,--wrap=remove,--wrap=rename,--wrap=rmdir,--wrap=fopen
 # out-06, size7: the game's code and data at fixed places in the caches'
 # ways (nspire_lineio.ld, common.h NSPIRE_LINEIO and NSPIRE_PINNED_LAYOUT;
 # ld 2.43 or later). The map: tools/pin_layout.py, tests/layout_pinned.py.
@@ -214,7 +214,7 @@ LOCAL_OBJS := \
   nspire_selfstore.o nspire_rom_convert.o nspire_rom_manager.o nspire_ui.o nspire_ui_screens.o nspire_controls.o nspire_bind.o nspire_dialog.o \
   nspire_tickrate.o nspire_usbpad_glue.o nspire_usbport.o nspire_arbiter.o nspire_usbcycle.o nspire_exit.o \
   nspire_padstatus.o nspire_padlog.o nspire_padpage.o nspire_drive.o nspire_drive_page.o nspire_audio.o nspire_audio_page.o nspire_cheats.o \
-  nspire_devices.o nspire_drive_saves.o nspire_bt_glue.o nspire_bt_page.o \
+  nspire_devices.o nspire_drive_saves.o nspire_bt_glue.o nspire_bt_page.o nspire_latency.o nspire_usbquiet.o \
   newlib_qsort.o newlib_strstr.o
 
 # The game's code and data, pinned (tools/pin_layout.py;
@@ -314,7 +314,7 @@ zlib_%.o: $(ZLIB_DIR)/%.c
 # date, the gamepad driver's. Rewritten only when the id changes.
 nspire_build_id.h: FORCE
 	@sh tools/build_id.sh $@ $(USBPAD_DIR) $(USBPAD) .
-nspire_link.o nspire_padlog.o nspire_ui_screens.o: nspire_build_id.h
+nspire_link.o nspire_padlog.o nspire_bt_glue.o nspire_ui_screens.o: nspire_build_id.h
 
 # Bluetooth's library, by its own Makefile (nothing to do, usually), with
 # gpSP's shim and pad headers.

@@ -11,12 +11,30 @@ static const volatile uint32_t zero_word;
 const volatile uint32_t *nspire_bt_wake = &zero_word;
 unsigned nspire_bt_live;
 
+/* (2026-12-12) "Home / PS" was for two makers' pads: each controller's own wake button, by its name */
+const char *nspire_bt_center_button(const char *name)
+{
+  if (!name)
+    name = "";
+  if (strstr(name, "DualSense") || strstr(name, "DUALSHOCK") || strstr(name, "PLAYSTATION") ||
+      strstr(name, "PlayStation") || !strcmp(name, "Wireless Controller"))
+    return "PS button";
+  if (strstr(name, "Xbox"))
+    return "Xbox button";
+  if (strstr(name, "Pro Controller") || strstr(name, "Joy-Con") || strstr(name, "8BitDo") || strstr(name, "Switch"))
+    return "Home button";
+  return "center button (logo or Home)";
+}
+
 #ifdef NSPIRE_NO_BT
 
 int nspire_bt_built(void) { return 0; }
 void nspire_bt_glue_start(void) {}
 void nspire_bt_glue_apply(void) {}
 uint32_t nspire_bt_glue_poll(int in_game) { (void)in_game; return 0; }
+uint32_t nspire_bt_glue_latch(void) { return 0; }
+void nspire_bt_glue_wait_look(void) {}
+int nspire_bt_glue_peek(int slot, uint32_t *reports, uint32_t *buttons) { (void)slot; (void)reports; (void)buttons; return 0; }
 void nspire_bt_glue_frame(uint32_t hotkeys) { (void)hotkeys; }
 int nspire_bt_os_time(uint32_t due, uint32_t began, int paced) { (void)due; (void)began; (void)paced; return 0; }
 int nspire_bt_glue_audio_frame(int mode, int usb_streaming) { (void)mode; (void)usb_streaming; return 0; }
@@ -37,6 +55,9 @@ int nspire_bt_glue_slot_number(int slot) { (void)slot; return 0; }
 void nspire_bt_glue_codec(void) {}
 void nspire_bt_glue_atexit(void) {}
 void nspire_bt_glue_flush(void) {}
+int nspire_bt_glue_hub_held(void) { return 0; }
+void nspire_bt_glue_hub_release(void) {}
+int nspire_bt_glue_power_quiet(void) { return 0; }
 const char *nspire_bt_glue_status(void) { return NULL; }
 int nspire_bt_usb_active(void) { return 0; }
 uint32_t nspire_bt_usb_traffic(void) { return 0; }
@@ -65,11 +86,17 @@ int nspire_bt_glue_toast_text(int type, int player, int kind, int err, const cha
 #include "nspire_os.h"
 #include "nspire_frontend.h"
 #include "nspire_paths.h"
+#if __has_include("nspire_build_id.h")
+#include "nspire_build_id.h"
+#else
+#define NSPIRE_BUILD_GIT "unknown"
+#endif
 #include "nspire_padlog.h"
 #include "nspire_link.h"
 #include "nspire_audio.h"
 #include "nspire_usbpad_glue.h"
 #include "nspire_exit.h"
+#include "nspire_usbquiet.h"
 #include "nspire_bluetooth.h"
 #include "nspire_bt.h"
 #include "bt_port.h"
@@ -99,14 +126,19 @@ void nspire_bt_glue_write_log(void);
 #define LIVE_URGENT_MS  500
 #define LIVE_GAP_MS     2000
 #define LIVE_BEAT_MS    60000
+#define LIVE_BEAT_MENU_MS 10000  /* (2026-12-12) out of a game: both freezes (Dec 5, Dec 12) came in the menus with
+                                   * the log's last line seconds before: the next one within 10 s, and what was on */
 #define LIVE_LINES      64
-#define LIVE_MAX        300
+#define LIVE_LINES_MAX  600     /* (r19-quiet) after a wait, and the run's first write: up to the port's ring (nspire-bt
+                                 * bt_port_log.c BTL_RING, 600 since 2026-12-04) */
+#define LIVE_MAX        600
 
 static int started, stopped, exit_set;
 static unsigned flags;                  /* the last nspire_bt_poll's */
 static uint32_t keys;
 static uint32_t start_ms;
 static int bt_mode = -1;                /* the headphones' last frame_begin mode */
+static unsigned bt_buffer;
 static int on_seen;                     /* Bluetooth was on once (a later "on" is news) */
 
 /* the clock: ms from the timer's ticks, wrapping at 2^32 */
@@ -164,6 +196,20 @@ int nspire_bt_glue_note_event(int *type, int *player, int *kind, int *err, char 
   *err = note_ev.err;
   snprintf(name, size, "%s", note_ev.name);
   return 1;
+}
+
+/* (2026-12-04) a paired Classic pad of that name (the event's name, maybe cut): it comes back by calling us */
+static int paired_classic(const char *name)
+{
+  int i;
+  size_t k = name ? strlen(name) : 0;
+  for (i = 0; k && i < nspire_bt_paired_count(); i++)
+  {
+    const struct nspire_bt_device *d = nspire_bt_paired(i);
+    if (d && !d->le && d->type == NSPIRE_BT_DEV_PAD && !strncmp(d->name, name, k))
+      return 1;
+  }
+  return 0;
 }
 
 /* A toast's words, OSD_TEXT_MAX (63) characters at the most whatever the
@@ -227,7 +273,36 @@ int nspire_bt_glue_toast_text(int type, int player, int kind, int err, const cha
       break;
     }
 #endif
-    n = snprintf(out, size, "Couldn't connect to %.36s", name);
+    /* (r19-le) the reason in one plain line (the library's code: an HCI or BTstack status) */
+    switch (err)
+    {
+    case 0x04:   /* page timeout, an LE connect unanswered */
+      /* (2026-12-04) a paired Classic pad neither called (the library listened first) nor answered our page: it
+       * sleeps, and its center button (PS, Xbox, Home) brings it back; "in pairing mode?" sent players to forget it and pair
+       * it again */
+      if (paired_classic(name))
+        n = snprintf(out, size, "%.24s asleep? Press its %s", name, nspire_bt_center_button(name));
+      else
+        n = snprintf(out, size, "%.28s didn't answer: in pairing mode?", name);
+      break;
+    case 0x05: case 0x06: case 0x18: case 0x29:   /* authentication failure, key missing, pairing refused */
+      n = snprintf(out, size, "%.28s refused the pairing", name);
+      break;
+    case 0x0C:   /* command disallowed: the dongle refused it even after its restart (2026-12-05: the library
+                  * cancels the dongle's own connect and retries, then restarts the dongle and resumes by itself;
+                  * "radio busy, try again" told the player nothing useful) */
+      n = snprintf(out, size, "%.22s: replug the Bluetooth dongle", name);
+      break;
+    case 0x10: case 0x22:   /* connected, its set-up never finished */
+      n = snprintf(out, size, "%.24s didn't finish connecting", name);
+      break;
+    case 0x08: case 0x13: case 0x16: case 0x3E: case 0x6A:   /* the link lost or ended */
+      n = snprintf(out, size, "%.28s dropped the link", name);
+      break;
+    default:
+      n = snprintf(out, size, "Couldn't connect to %.28s (%02X)", name, (unsigned)err & 0xFF);
+      break;
+    }
     break;
   case NSPIRE_BT_EV_NOT_SUPPORTED:
     n = snprintf(out, size, "%.28s: not a controller or headphones", name);
@@ -296,14 +371,18 @@ static void pads_changed(void)
     cached_name[0] = 0;
 }
 
-static uint32_t pad_keys_now(void)
+static uint32_t pad_keys_now(int ahead)
 {
   uint32_t k = 0;
   int i;
 
   for (i = 0; i < NSPIRE_BT_PADS; i++)
   {
+#if NSPIRE_BT_API_LEVEL >= 4
+    const struct usbpad_state *s = ahead ? nspire_bt_pad_ahead(i) : nspire_bt_pad(i);   /* (r19-lat) */
+#else
     const struct usbpad_state *s = nspire_bt_pad(i);
+#endif
     uint32_t b = s->buttons;
 
     if (!s->connected)
@@ -511,8 +590,9 @@ int nspire_bt_os_time(uint32_t due, uint32_t began, int paced)
 
 static uint32_t live_at, live_beat_at, live_count_seen, n_live;
 static int live_any;
+static int keep_previous_live;
 static uint32_t live_critical, live_other;   /* what the last write saw: the watchdog, the port; pads, headphones */
-static char beat_line[160];
+static char beat_line[320];
 static uint32_t beat_seq, beat_seq_seen;
 
 static void live_path(char *out, unsigned size, const char *name)
@@ -531,61 +611,246 @@ static void live_keep_last(void)
   f = fopen(from, "rb");
   if (!f)
     return;
+  {
+    /* (r19-bt) its last write's clock against this start's: a run that reset by itself (or lost power and got
+     * it back) starts again within about a minute of its last write; one that froze waited for the player's
+     * reset (the gap only bounds it: a freeze right after the last write and a quick reset look alike) */
+    /* (2026-12-04, later: appended, its last write's clock is the last "clock " in it: its tail read) */
+    static char tail[4097];
+    const char *c, *last = NULL;
+    char *end;
+    unsigned long then;
+    long size;
+    size_t n;
+    if (fseek(f, 0, SEEK_END) == 0 && (size = ftell(f)) > 0)
+      (void)fseek(f, size > 4096 ? size - 4096 : 0, SEEK_SET);
+    else
+      (void)fseek(f, 0, SEEK_SET);
+    n = fread(tail, 1, sizeof(tail) - 1, f);
+    tail[n] = 0;
+    for (c = tail; (c = strstr(c, "clock ")) != NULL; c += 6)
+      last = c;
+    /* (strtoul, as sscanf's "%lu" reads it: sscanf would link newlib's whole scanf, about 30 KB of code) */
+    if (last && (then = strtoul(last + 6, &end, 10), end != last + 6))
+      bt_port_log("glue: the last run's live log was last written %lu s before this start",
+                  (unsigned long)(nspire_rtc_seconds() - (u32)then));
+  }
   fclose(f);
   live_path(to, sizeof(to), "gpsp_bt_froze.txt.tns");
-  remove(to);
-  if (rename(from, to) != 0)
-    remove(from);
+  if (!nspire_file_replace(from, to))
+  {
+    keep_previous_live = 1;
+    nspire_link_log("bluetooth: previous live log could not be archived; kept at gpsp_bt_live.txt.tns");
+    return;
+  }
   bt_port_log("glue: the last run did not end cleanly: its live Bluetooth log kept as gpsp_bt_froze.txt.tns");
   nspire_link_log("bluetooth: the last run did not end cleanly: its live Bluetooth log is gpsp_bt_froze.txt.tns");
 }
 
 /* (no heap taken: the counters from a buffer on the stack, the port's lines
  * as they are kept) */
+static uint32_t live_count_written;   /* (r19-quiet) the port's line count at the last live write */
+static int live_waited;               /* ...and a write or a marker waited since (nspire_usbquiet.h) */
+
+#define LIVE_ATTEMPTS 12   /* the player's attempts in each live write (the library keeps 40) */
+
+static void write_attempts(FILE *f, char *buf, unsigned size, int latest)
+{
+#if NSPIRE_BT_API_LEVEL >= 4
+  int count = nspire_bt_attempt_count();
+  int i = latest && count > latest ? count - latest : 0;
+  if (latest && !count)
+    return;
+  fprintf(f, "\n-- the player's attempts (%d, the oldest first) --\n", count - i);
+  for (; i < count; i++)
+    if (nspire_bt_attempt_text(i, buf, size))
+      fprintf(f, "%s\n", buf);
+#endif
+}
+
+/* (2026-12-04, later) Appended, not rewritten: each write after the run's first adds the port's lines since the
+ * last one (every one the port still holds: its ring keeps 600), its heartbeat when new, and the attempts when
+ * they changed. A rewrite kept only the latest 64 lines: on Dec 4 the page's searches (ten lines every 10 s)
+ * pushed the DualSense's failed connect out of it before the run froze, and the cause was lost. Past
+ * LIVE_FILE_MAX the file starts over (the header, the latest lines). Each write is still one small file write. */
+#define LIVE_FILE_MAX   (256u * 1024u)
+static uint32_t live_bytes;           /* the live log's size after the last write (0: not written in this run) */
+/* (2026-12-04, later) The pad log's entries go into the live log too (nspire_padlog_pushed / _line_back): what
+ * the dock's hub and the wired controllers did is then in the one file a run that stops leaves behind. A
+ * stop on Dec 4: the pad log's last write was 226 s old, the wired Switch Pro and DualSense plugged in after it
+ * (the brightness going up and down with them) are in no file. LIVE_PAD_LINES a write at the most (the newest). */
+#define LIVE_PAD_LINES 64
+static uint32_t live_pad_written, live_pad_seen;
+
+static void live_pad_lines(FILE *f)
+{
+  static char line[800];
+  uint32_t fresh = nspire_padlog_pushed() - live_pad_written;
+  unsigned n = fresh > LIVE_PAD_LINES ? LIVE_PAD_LINES : (unsigned)fresh;
+  int k;
+
+  if (fresh > n)
+    fprintf(f, "pad: (%lu older entries of the pad log since the last write are not here)\n",
+            (unsigned long)(fresh - n));
+  for (k = (int)n - 1; k >= 0; k--)
+    if (nspire_padlog_line_back((unsigned)k, line, sizeof(line)))
+      fprintf(f, "pad: %s\n", line);
+  live_pad_written = nspire_padlog_pushed();
+}
+static uint32_t live_att_sig = 1;     /* the attempts' words at the last write, summed */
+static uint32_t live_beat_written;    /* the heartbeat's number in the last write */
+
+static uint32_t attempts_sig(char *buf, unsigned size)
+{
+  uint32_t sig = 0;
+#if NSPIRE_BT_API_LEVEL >= 4
+  int i, count = nspire_bt_attempt_count();
+  for (i = 0; i < count; i++)
+    if (nspire_bt_attempt_text(i, buf, size))
+    {
+      const unsigned char *c;
+      for (c = (const unsigned char *)buf; *c; c++)
+        sig = sig * 31u + *c;
+    }
+  sig += (uint32_t)count;
+#else
+  (void)buf;
+  (void)size;
+#endif
+  return sig;
+}
+
 static void live_write(uint32_t now)
 {
   char path[600], text[1200];
   FILE *f;
-  int k;
+  int k, lines;
 
+  if (keep_previous_live)
+    return;
   live_path(path, sizeof(path), "gpsp_bt_live.txt.tns");
+  if (live_bytes && live_bytes < LIVE_FILE_MAX)
+  {
+    uint32_t fresh = bt_port_log_count() - live_count_written, lost = 0, sig;
+    long end;
+
+    f = fopen(path, "ab");
+    if (!f)
+      return;
+    fprintf(f, "-- live write %lu at %lu ms, clock %lu s --\n", (unsigned long)n_live + 1,
+            (unsigned long)(now - start_ms), (unsigned long)nspire_rtc_seconds());
+    for (k = (int)(fresh > 100000u ? 100000u : fresh) - 1; k >= 0; k--)
+    {
+      const char *l = bt_port_log_recent((unsigned)k);
+      if (l && l[0])
+        fprintf(f, "%s\n", l);
+      else
+        lost++;
+    }
+    if (lost)
+      fprintf(f, "(%lu lines since the last write were no longer held by the port's log)\n", (unsigned long)lost);
+    live_count_written = bt_port_log_count();
+    live_waited = 0;
+    live_pad_lines(f);
+    if (beat_line[0] && beat_seq != live_beat_written)
+      fprintf(f, "%s (the glue's heartbeat)\n", beat_line);
+    live_beat_written = beat_seq;
+    sig = attempts_sig(text, sizeof(text));
+    if (sig != live_att_sig)
+    {
+      live_att_sig = sig;
+      write_attempts(f, text, sizeof(text), LIVE_ATTEMPTS);
+    }
+    end = ftell(f);
+    fclose(f);
+    live_bytes = end > 0 ? (uint32_t)end : live_bytes + 1;
+    n_live++;
+    live_any = 1;
+    return;
+  }
   f = fopen(path, "wb");
   if (!f)
     return;
   nspire_bt_glue_log_text(text, sizeof(text));
   fprintf(f, "gpSP Bluetooth log, live at %lu ms (write %lu; the exit removes this file: here, the run did not end "
-          "cleanly)\n%s\n\n", (unsigned long)(now - start_ms), (unsigned long)n_live + 1, text);
-  for (k = LIVE_LINES - 1; k >= 0; k--)
+          "cleanly; clock %lu s)\nbuild " NSPIRE_BUILD_GIT "\n%s\n\n", (unsigned long)(now - start_ms), (unsigned long)n_live + 1,
+          (unsigned long)nspire_rtc_seconds(), text);
+  /* (r19-quiet) every line since the last write, when a wait made them more than LIVE_LINES (as many as the
+   * port's ring holds: LIVE_LINES_MAX); (2026-12-04, later) the run's first write: every line so far */
+  {
+    uint32_t fresh = bt_port_log_count() - live_count_written;
+    lines = (live_waited || !live_bytes) && fresh > LIVE_LINES ? (fresh < LIVE_LINES_MAX ? (int)fresh : LIVE_LINES_MAX)
+                                                               : LIVE_LINES;
+    live_count_written = bt_port_log_count();
+    live_waited = 0;
+  }
+  for (k = lines - 1; k >= 0; k--)
   {
     const char *l = bt_port_log_recent((unsigned)k);
     if (l && l[0])
       fprintf(f, "%s\n", l);
   }
+  live_pad_lines(f);
   if (beat_line[0])
     fprintf(f, "%s (the glue's last heartbeat)\n", beat_line);
+  live_beat_written = beat_seq;
+  /* (2026-12-02) the last LIVE_ATTEMPTS: a run tried every controller, and a freeze kept only the
+   * last two (both the DualSense): the failed Xbox, Switch Pro and 8BitDo ones were lost with the exit's log */
+  write_attempts(f, text, sizeof(text), LIVE_ATTEMPTS);
+  live_att_sig = attempts_sig(text, sizeof(text));
+  {
+    long end = ftell(f);
+    live_bytes = end > 0 ? (uint32_t)end : 1;
+  }
   fclose(f);
   n_live++;
   live_any = 1;
 }
 
+/* (2026-12-03) The player is doing Bluetooth now: a search runs, or a connect they asked for is under way. Out of
+ * a game (live_tick's in_game 0: the Bluetooth page, the menus; no game sound or play to break up) the live log is
+ * written then as if nothing played: a run that reset during Bluetooth work with the sound adapter in had left
+ * no live log at all. In a game (a connect still under way after the page was left) R11t's rule stands. */
+static int player_on_bt(void)
+{
+#if NSPIRE_BT_API_LEVEL >= 2
+  const struct nspire_bt_device *d;
+  int i;
+
+  if (nspire_bt_scanning())
+    return 1;
+  for (i = 0; (d = nspire_bt_scan_result(i)) != NULL; i++)
+    if (d->attempt == NSPIRE_BT_ATTEMPT_ASKED)
+      return 1;
+  for (i = 0; (d = nspire_bt_paired(i)) != NULL; i++)
+    if (d->attempt == NSPIRE_BT_ATTEMPT_ASKED)
+      return 1;
+  return 0;
+#else
+  return nspire_bt_scanning();
+#endif
+}
+
 /* Each frame's (or menu pass's) poll, after it: the heartbeat line and the
  * live write when they are due (a compare or two otherwise). */
-static void live_tick(void)
+static void live_tick(int in_game)
 {
   uint32_t now, critical, other;
   bt_port_info_t in;
-  int streaming;
+  int streaming, on_bt;
 
   if (n_live >= LIVE_MAX)
     return;
   now = clock_ms();
   if (now - live_at < LIVE_URGENT_MS)
     return;
+
   bt_port_info(&in);
   if (!in.dongles_seen && !bt_port_problem()[0])
     return;
-  if (bt_port_usb_active() && now - live_beat_at >= LIVE_BEAT_MS)
+  if (bt_port_usb_active() && now - live_beat_at >= (in_game ? LIVE_BEAT_MS : LIVE_BEAT_MENU_MS))
   {
+    int n;
     /* the heartbeat: the glue's own line (never in the port's ring, where
      * a long session's would push the incident's lines out), replaced */
     live_beat_at = now;
@@ -595,29 +860,56 @@ static void live_tick(void)
              (unsigned long)(now % 1000), (unsigned long)n_polls, (unsigned long)n_polls_frame,
              (unsigned long)n_windows, (unsigned long)n_sleeps, (unsigned long)in.events_in,
              (unsigned long)in.acl_in, (unsigned long)in.acl_out, (unsigned)in.hung);
+    /* (2026-12-12) what gpSP was doing: a freeze's last heartbeat says it */
+    n = (int)strlen(beat_line);
+    if (n > 0 && (unsigned)n < sizeof(beat_line))
+      snprintf(beat_line + n, sizeof(beat_line) - (unsigned)n, "; now: %s%s%s, pads %d, headphones %s, port %s, "
+               "hub %s, wired pads %d", in_game ? "in a game" : "in the menus",
+               nspire_bt_scanning() ? ", searching" : "", player_on_bt() ? ", a connect asked" : "",
+               nspire_bt_pad_count(), nspire_bt_audio_active() ? "on" : "off",
+               bt_port_state() == BT_PORT_READY ? "ready" : bt_port_state() == BT_PORT_STARTING ? "starting" :
+               bt_port_state() == BT_PORT_FAILED ? "failed" : "other",
+               nspire_usbhub_present() ? "in" : "out", nspire_usbpad_pads());
   }
-  if ((bt_port_log_count() == live_count_seen && beat_seq == beat_seq_seen) || !nspire_link_quiet_for_writes())
+  if ((bt_port_log_count() == live_count_seen && beat_seq == beat_seq_seen && nspire_padlog_pushed() == live_pad_seen) ||
+      !nspire_link_quiet_for_writes())
     return;
+  /* (r19-quiet) nor while the OS's USB stack sets a device up, the dongle between its attach and WORKING + 2 s
+   * among them (nspire_usbquiet.h): the lines stay in the port's log; the next write has them (live_write: all
+   * since the last one, as many as the port's ring keeps) */
+  if (!nspire_usb_quiet_for_writes())
+  {
+    nspire_usb_quiet_held(QW_BTLIVE);
+    live_waited = 1;
+    return;
+  }
   /* critical: the watchdog, the port given up (written whatever plays: the
    * moments a freeze would follow); other changes (pads, headphones, the
    * port's other states) and new lines only while nothing plays that a
    * 100-290 ms stall of the USB callbacks would be heard or felt in (R11t):
    * a sound adapter, headphones, a controller on the cable */
   critical = (in.watchdog_fires & 0xFF) | (u32)in.hung << 8 | (u32)(bt_port_state() == BT_PORT_FAILED) << 12;
+  if (bt_port_state() == BT_PORT_STARTING && critical == live_critical)
+    return;   /* (r19-bt: no file write while a dongle is brought up, but for the watchdog's moments: the
+               * bring-up's own markers say where it is) */
   other = (u32)bt_port_state() | (u32)nspire_bt_pad_count() << 4 | (u32)(nspire_bt_audio_active() != 0) << 8;
-  streaming = nspire_usbaudio_active() || nspire_bt_audio_active() || nspire_usbpad_pads() > 0;
+  /* (2026-12-03) the sound adapter only while the game's sound plays through it (nspire_usbaudio_audible), and
+   * nothing counts while the player is doing Bluetooth (player_on_bt) */
+  on_bt = !in_game && player_on_bt();
+  streaming = !on_bt && (nspire_usbaudio_audible() || nspire_bt_audio_active() || nspire_usbpad_pads() > 0);
   if (critical == live_critical)
   {
     if (streaming)
       return;
     if (other == live_other && now - live_at < LIVE_GAP_MS)
       return;
-    if (other == live_other && nspire_bt_pad_count())
+    if (other == live_other && nspire_bt_pad_count() && !on_bt)
       return;   /* (new lines alone: not under a Bluetooth controller's play either) */
   }
   live_critical = critical;
   live_other = other;
   live_count_seen = bt_port_log_count();
+  live_pad_seen = nspire_padlog_pushed();
   beat_seq_seen = beat_seq;
   live_at = now;
   live_write(now);
@@ -637,7 +929,7 @@ static void live_append(const char *line)
   FILE *f;
   uint32_t t;
 
-  if (!stop_marks)
+  if (!stop_marks || keep_previous_live)
     return;
   t = clock_ms();
   live_path(path, sizeof(path), "gpsp_bt_live.txt.tns");
@@ -651,35 +943,45 @@ static void live_append(const char *line)
   stop_marks_ms += clock_ms() - t;
 }
 
-/* r19-bt, a freeze after a dongle was plugged and Bluetooth switched off and on in its start-up (the live log's
- * last line its first USB requests): the bring-up's steps ("bt start: step N: ...") the same way, during play
- * too: a fresh live log at the first of a start-up, then each step's line appended before it runs (a small
- * write: the USB callbacks wait for it, R11t, a few times a plug-in), the trail closed at WORKING. Not while
- * the link runs; START_MARKS_MAX a run. */
+/* r19-bt: the bring-up's markers ("bt start: step N: ...") on storage, but never near a dongle's attach:
+ * three unclean runs stopped within 0.1-1 s of an attach behind a hub, each with a live-log write of
+ * gpSP's in the poll that saw the attach (a write stalls the USB callbacks 100-290 ms, R11t); a good
+ * bring-up had none there. So: no write at the attach (the rings' step) nor inside the upload; a fresh live
+ * log at the first request after the port's settle (1.5 s after the attach), at BTstack's power-on, at
+ * WORKING, and for the start's firmware read and a waiting connect's turn. A stop in a bring-up leaves the
+ * last of these. Not while the link runs; START_MARKS_MAX a run, not counted among the live writes. */
 #define START_MARKS_MAX 64
-static int start_trail;
 static uint32_t start_marks_n;
 static void start_mark(const char *line)
 {
-  int up = strstr(line, ": up: ") != NULL;
+  uint32_t n0;
 
+  if (!strstr(line, ": up: ") && !strstr(line, ": BTstack power on") && !strstr(line, ": USB: its first requests") &&
+      !strstr(line, "firmware files read once") && !strstr(line, ": connect "))
+    return;   /* (the attach moment, the upload's commands: in the log, not written now) */
   if (start_marks_n >= START_MARKS_MAX || !nspire_link_quiet_for_writes())
     return;
-  start_marks_n++;
-  if (!start_trail)
+  if (!nspire_usb_quiet_for_writes())
   {
-    uint32_t n0 = n_live;   /* (not one of the run's live writes: counted with the trail) */
-    live_write(clock_ms());   /* (its lines end with this one) */
-    n_live = n0;
-    start_trail = !up;
+    /* Keep the line in the port's log for the next write after USB settles. */
+    nspire_usb_quiet_held(QW_BTMARK);
+    live_waited = 1;
     return;
   }
-  stop_marks++;
-  live_append(line);
-  stop_marks--;
-  stop_marks_n--;   /* (counted here, not as the stop's) */
-  if (up)
-    start_trail = 0;
+  start_marks_n++;
+  n0 = n_live;
+  live_write(clock_ms());
+  n_live = n0;
+  if (strcmp(bt_port_log_recent(0), line))
+  {
+    /* (a port whose log ring does not hold the step's line: it is added at the end) */
+    uint32_t ms0 = stop_marks_ms;   /* (not the stop's) */
+    stop_marks++;
+    live_append(line);
+    stop_marks--;
+    stop_marks_n--;
+    stop_marks_ms = ms0;
+  }
 }
 
 static void stop_step(const char *line)
@@ -700,9 +1002,18 @@ static void live_remove(void)
   live_path(path, sizeof(path), "gpsp_bt_live.txt.tns");
   remove(path);
   live_any = 0;
+  live_bytes = 0;
 }
 
 /* ---- start, poll ---- */
+
+static void apply_audio_buffer(void)
+{
+  /* Medium is the library's original 100 ms setting. The negotiated
+   * packet lead and the headphones' own buffering are additional. */
+  bt_buffer = nspire_audio_buffer;
+  nspire_bt_audio_set_latency(70u + 30u * (bt_buffer % 3));
+}
 
 static void codec_apply(void)
 {
@@ -744,6 +1055,100 @@ void nspire_bt_glue_atexit(void)
 
 /* The key store written now, from quit() before its USB shutdowns (the stop
  * writes no file), or a menu pass. */
+/* r19-bt: a hub that leaves the port and comes back by itself. In a hardware log a bus-powered hub fell off
+ * twice in 12 s (once 0.3 s into the radio's first page), then the run stopped 0.02 s into the next page: the
+ * dongle's current through a hub with no power of its own. Twice within HUB_DROPS_MS: said once (a toast, the
+ * Bluetooth page's line), and the dongle is held (Bluetooth's radio off, the setting kept) until the hub has
+ * stayed 10 s or the player asks (the Bluetooth page's switch, off and on). */
+#define HUB_DROPS_MS  60000u   /* (2026-12-03: 60 s again. 15 s on Dec 2 only (a2132a8): the dock's two drops 50 s
+                                * apart on Dec 2 were taken for its cable being moved, and with the hold that
+                                * short the dock reset the calculator on Dec 3, nothing moved; bfb64b4, the build
+                                * that ran the dock with the dongle, the sound adapter and a wired pad, had 60 s) */
+#define HUB_STAY_MS   10000u
+static int hub_seen, hub_held;
+static uint32_t hub_drop_at[2], hub_back_at;
+static unsigned hub_drops, hub_lost_seen;
+
+static void hub_watch(void)
+{
+  int in = nspire_usbhub_present() != 0;
+  unsigned lost = nspire_usbhub_lost();
+  uint32_t t = clock_ms();
+
+  /* (r19-usb) the pad glue's one observation of it: a hub that left the port by itself (not the adapter out,
+   * not a restart of gpSP's), which also counts it as having no power of its own from then on */
+  if (lost != hub_lost_seen)
+  {
+    hub_lost_seen = lost;
+    hub_drop_at[0] = hub_drop_at[1];
+    hub_drop_at[1] = t;
+    hub_drops++;
+    bt_port_log("glue: the hub left the port by itself (%u so far)", hub_drops);
+    if (hub_drops >= 2 && t - hub_drop_at[0] < HUB_DROPS_MS && !hub_held && nspire_bt_enabled)
+    {
+      hub_held = 1;
+      bt_port_log("glue: the hub left twice in %lu ms: the dongle held (a hub with its own power, or the dongle "
+                  "alone on the adapter)", (unsigned long)(t - hub_drop_at[0]));
+      (void)nspire_bt_power(0);
+      toast("The hub lost power: use a powered hub or the dongle alone");
+    }
+  }
+  if (!hub_seen && in)
+    hub_back_at = t;
+  if (hub_held && in && t - hub_back_at >= HUB_STAY_MS)
+    nspire_bt_glue_hub_release();
+  hub_seen = in;
+}
+
+int nspire_bt_glue_hub_held(void)
+{
+  return hub_held;
+}
+
+/* A hub came onto the port or left it by itself: the pad glue's word (it watches the port whether or not
+ * Bluetooth has anything to do). With Bluetooth on and nothing for it to do (no dongle yet) the per-frame sites
+ * have stopped calling the poll, and the library's own USB match takes a dongle only: without this a hub plugged
+ * in after that was never seen here, so neither the hub watch (two drops in a minute) nor the menus' OS time
+ * for a hub's devices ran for it. One poll follows; the hub watch then keeps the glue awake while the hub is in. */
+void nspire_bt_glue_hub_news(void)
+{
+  if (started && nspire_bt_enabled)
+    nspire_bt_live = 1;
+}
+
+void nspire_bt_glue_hub_release(void)
+{
+  if (!hub_held)
+    return;
+  hub_held = 0;
+  hub_drops = 0;
+  bt_port_log("glue: the dongle no longer held (the hub stayed, or asked)");
+  if (started && nspire_bt_enabled)
+    (void)nspire_bt_power(1);
+}
+
+/* (r19-usb) More asked of the hub than it can pass on (the pad glue's nspire_usbhub_over_budget: a hub with no
+ * power of its own, by its own word, whose devices declare more current than the USB rules let it pass on).
+ * (2026-12-02) A warning only (the Controller page, a toast, the pad log): Bluetooth as ever. Until then the radio
+ * only listened (no automatic reconnect, no search the page started by itself), and on Dec 2 that held a
+ * dock which says it has power of its own, after its cable had been moved (counted then as a hub with no
+ * power). The Bluetooth log says it once each time it begins. */
+static int quiet_on;
+
+int nspire_bt_glue_power_quiet(void)
+{
+  return 0;
+}
+
+static void power_quiet(void)
+{
+  int over = nspire_usbhub_over_budget();
+
+  if (over && !quiet_on)
+    bt_port_log("glue: more asked of the hub than it can pass on (a warning: Bluetooth as before)");
+  quiet_on = over;
+}
+
 void nspire_bt_glue_flush(void)
 {
   if (started && !bt_port_dead() && bt_port_tlv_dirty())
@@ -803,6 +1208,7 @@ static void start(void)
   nspire_bt_wake = bt_port_idle_word();
   nspire_bt_live = 1;     /* (one poll: the state as it starts) */
   nspire_bt_audio_set_input_rate(sound_frequency);
+  apply_audio_buffer();
   codec_apply();
 }
 
@@ -836,14 +1242,98 @@ void nspire_bt_glue_apply(void)
     codec_apply();
 }
 
+static int ahead_frame;
+static uint32_t n_ahead, n_ahead_reports;
+static uint32_t n_latch, n_latch_reports, n_wait_look, n_wait_reports;
+
+/* the dongle's port read on copies (the read-ahead's way): at the vertical blank, or in the frame's wait */
+static void look(uint32_t *calls, uint32_t *reports)
+{
+#if NSPIRE_BT_API_LEVEL >= 4
+  int n;
+
+  if (!started || stopped || !nspire_bt_pad_count() || bt_port_state() != BT_PORT_READY)
+    return;
+  if (flags & NSPIRE_BT_WANT_IRQ)
+    window();
+  (*calls)++;
+  if ((n = nspire_bt_poll_input()) > 0)
+  {
+    *reports += (uint32_t)n;
+    keys = pad_keys_now(1);
+  }
+#else
+  (void)calls;
+  (void)reports;
+#endif
+}
+
+uint32_t nspire_bt_glue_latch(void)
+{
+  look(&n_latch, &n_latch_reports);
+  return keys;
+}
+
+void nspire_bt_glue_wait_look(void)
+{
+  look(&n_wait_look, &n_wait_reports);
+}
+
+int nspire_bt_glue_peek(int slot, uint32_t *reports, uint32_t *buttons)
+{
+  const struct usbpad_state *s;
+
+  if (!started || stopped || slot < 0 || slot >= NSPIRE_BT_PADS)
+    return 0;
+#if NSPIRE_BT_API_LEVEL >= 4
+  s = nspire_bt_pad_ahead(slot);
+#else
+  s = nspire_bt_pad(slot);
+#endif
+  if (!s || !s->connected)
+    return 0;
+  *reports = s->reports;
+  *buttons = s->buttons;
+  return 1;
+}
+
 uint32_t nspire_bt_glue_poll(int in_game)
 {
   if (!started)
     return 0;
   if (in_game)
-    return keys;   /* (the frame's poll ran in its OS-time slot: nspire_bt_os_time) */
+  {
+    /* (the frame's poll runs in its OS-time slot: nspire_bt_os_time.) r19-lat: the pads' reports that came in
+     * since then, read now, once a game frame (in_game: its number), while the dongle works (not while it
+     * starts or stops) and a pad is in: the CPU's interrupts on for a moment (the dongle's completions), no OS
+     * sleep, no BTstack: the library decodes what waits in the port on copies (nspire_bt_poll_input), the
+     * slot's poll takes the same packets as before. A report that came before the read is in it, not in the
+     * next frame's. */
+#if NSPIRE_BT_API_LEVEL >= 4
+    if (in_game != ahead_frame && nspire_bt_pad_count() && !stopped && bt_port_state() == BT_PORT_READY)
+    {
+      int n;
+
+      ahead_frame = in_game;
+      if (flags & NSPIRE_BT_WANT_IRQ)
+        window();
+      n_ahead++;
+      if ((n = nspire_bt_poll_input()) > 0)
+      {
+        n_ahead_reports += (uint32_t)n;
+        keys = pad_keys_now(1);
+      }
+    }
+#endif
+    /* The USB interrupt can report a physical unplug before the full BT
+     * poll retires the pad slots, including during the window above. */
+    if (keys && bt_port_state() != BT_PORT_READY)
+      keys = 0;
+    return keys;
+  }
   /* a menu pass: no frame loop places the dongle's time here */
   menu_seen = 1;
+  hub_watch();
   if (flags & NSPIRE_BT_WANT_IRQ)
     window();
   /* (r19-bt) also while Bluetooth waits for its dongle with a USB hub in: a device on a hub is set up by the
@@ -856,13 +1346,71 @@ uint32_t nspire_bt_glue_poll(int in_game)
   return keys;
 }
 
+/* (r19-quiet) the dongle's WORKING as the storage rule reads it: when it began (each poll) */
+static uint32_t up_at;
+static int up_seen, usb_seen;
+
+static void quiet_track(void)
+{
+  /* (2026-12-02) the dongle let go (pulled out, its hub gone, given up): the storage rule's departure. The
+   * CX II froze twice right as the TP-Link was pulled, each time with a storage write within 0.24 s after it */
+  int usb = bt_port_usb_active();
+  if (usb_seen && !usb && started && !stopped)
+    nspire_usb_quiet_gone("the Bluetooth dongle left");
+  usb_seen = usb;
+  if (bt_port_state() == BT_PORT_READY)
+  {
+    if (!up_seen)
+    {
+      up_seen = 1;
+      up_at = clock_ms();
+    }
+  }
+  else
+    up_seen = 0;
+}
+
+const char *nspire_bt_glue_busy_words(void)
+{
+  bt_port_info_t in;
+  enum bt_port_state s;
+
+  if (!started || stopped)
+    return NULL;
+  /* (2026-12-02) Bluetooth powering off, its dongle gone or not (BTstack's halting after a pull) */
+  if (bt_port_state() == BT_PORT_STOPPING)
+    return "the Bluetooth dongle is stopping";
+  if (!bt_port_usb_active())
+    return NULL;
+  if (hub_held && nspire_usbhub_present())
+    return "the Bluetooth dongle is held (the hub's power)";
+  bt_port_info(&in);
+  if (in.hung == 1)
+    return "the Bluetooth dongle is restarting";
+  s = bt_port_state();
+  if (s == BT_PORT_STARTING || s == BT_PORT_NO_DONGLE || s == BT_PORT_STOPPING)
+    return "the Bluetooth dongle is starting";
+  if (s == BT_PORT_READY && (!up_seen || clock_ms() - up_at < QUIET_UP_MS))
+    return "the Bluetooth dongle just started";
+  return NULL;
+}
+
+/* (r19-quiet) lines the live log has not had yet (nspire_usbquiet.c's marker) */
+int nspire_bt_glue_unwritten(void)
+{
+  return started && live_any && bt_port_log_count() != live_count_seen;
+}
+
 static void poll_now(int in_game)
 {
   n_polls++;
   n_polls_frame += in_game;
   flags = (unsigned)nspire_bt_poll();
+  quiet_track();
+  nspire_usb_quiet_poll();
   if (flags & NSPIRE_BT_EVENTS)
     take_events(in_game);
+  power_quiet();   /* (r19-usb: an automatic reconnect begun in that poll stopped at once while the hub is short) */
   /* (HCI commands go out with the CPU's interrupts on, the OS running
    * meanwhile: its keypad line off again, its busy cursor) */
   if (flags & NSPIRE_BT_WANT_IRQ)
@@ -888,19 +1436,25 @@ static void poll_now(int in_game)
       pads_changed();
     }
   }
-  if (nspire_bt_pad_count())
-    keys = pad_keys_now();
+  if (nspire_bt_pad_count() && bt_port_state() == BT_PORT_READY)
+    keys = pad_keys_now(0);
   /* the key store's file: a menu's time, never a game frame's */
-  if (!in_game && (flags & NSPIRE_BT_WANT_FLUSH))
+  if (!in_game && (flags & NSPIRE_BT_WANT_FLUSH) && !nspire_usb_quiet_for_writes())
+    nspire_usb_quiet_held(QW_BTKEYS);   /* (r19-quiet: the store stays dirty in memory, flushed when quiet) */
+  else if (!in_game && (flags & NSPIRE_BT_WANT_FLUSH))
   {
     nspire_bt_flush();
     n_flushes++;
   }
+  /* a hub to watch, frame by frame, and one that just left by itself: looked at BEFORE the word below is
+   * worked out, so the poll that a hub's arrival woke (nspire_bt_glue_hub_news) keeps the glue awake */
+  hub_watch();
   /* the glue's own work: pads, headphones, toasts, the OS's time; with the
    * port's word 0 too, the per-frame sites stop calling (NSPIRE_BT_IDLE) */
   nspire_bt_live = keys || nspire_bt_pad_count() || toast_rd != toast_wr || bt_mode > 0 ||
-                   (flags & (NSPIRE_BT_WANT_IRQ | NSPIRE_BT_WANT_TASK | NSPIRE_BT_AUDIO | NSPIRE_BT_EVENTS));
-  live_tick();
+                   (flags & (NSPIRE_BT_WANT_IRQ | NSPIRE_BT_WANT_TASK | NSPIRE_BT_AUDIO | NSPIRE_BT_EVENTS)) ||
+                   (nspire_bt_enabled && (hub_seen || hub_held || nspire_usbhub_lost() != hub_lost_seen));
+  live_tick(in_game);
 }
 
 /* ---- toasts in the game ---- */
@@ -1069,6 +1623,8 @@ int nspire_bt_glue_audio_frame(int mode, int usb_streaming)
    * plays under Output Bluetooth, the headphones are paused under Output
    * USB adapter. */
   take = nspire_bt_audio_active() && nspire_audio_output != NSPIRE_OUTPUT_USB;
+  if (take && bt_buffer != nspire_audio_buffer)
+    apply_audio_buffer();         /* a game's own settings were loaded */
   (void)usb_streaming;
   want = take && mode && nspire_audio_enabled && nspire_audio_volume ? mode : 0;
   if (take && bt_volume != nspire_audio_volume % (NSPIRE_VOLUME_MAX + 1))
@@ -1243,7 +1799,8 @@ int nspire_bt_glue_log_text(char *out, unsigned size)
                "bt: dongle %04x:%04x port %u, firmware %u (%lu B), power-ons %lu, HCI events %lu, ACL in %lu out %lu,"
                " commands %lu, USB errors %lu, drops %lu\n"
                "bt: glue polls %lu (%lu in the frames' OS time), windows %lu, OS sleeps %lu, flushes %lu, events %lu, toasts %lu, sound frames %lu;"
-               " the dongle a working device of gpSP's: %s\n"
+               " the dongle a working device of gpSP's: %s; read ahead at the keys %lu times, %lu reports; at the vertical blank %lu times, %lu reports;"
+               " in the frames' waits %lu times, %lu reports\n"
                "bt: watchdog fired %lu, restarts that worked %lu, now %s; live log writes %lu\n"
                "bt: memory: %lu KB held now, peak %lu KB (USB slots, rings, the firmware's copies while uploading);"
                " the last that failed: %lu B (%s)",
@@ -1254,6 +1811,7 @@ int nspire_bt_glue_log_text(char *out, unsigned size)
                (unsigned long)in.usb_errors, (unsigned long)in.drops, (unsigned long)n_polls, (unsigned long)n_polls_frame,
                (unsigned long)n_windows, (unsigned long)n_sleeps, (unsigned long)n_flushes, (unsigned long)n_events,
                (unsigned long)n_toasts, (unsigned long)n_audio_frames, nspire_bt_usb_active() ? "yes" : "no",
+               (unsigned long)n_ahead, (unsigned long)n_ahead_reports, (unsigned long)n_latch, (unsigned long)n_latch_reports, (unsigned long)n_wait_look, (unsigned long)n_wait_reports,
                (unsigned long)in.watchdog_fires, (unsigned long)in.recoveries,
                in.hung == 1 ? "restarting the dongle" : in.hung == 2 ? "given up (replug)" : "fine",
                (unsigned long)n_live, (unsigned long)(in.heap_now + 1023) / 1024,
@@ -1268,7 +1826,7 @@ int nspire_bt_glue_log_text(char *out, unsigned size)
 int nspire_bt_glue_stop_within(unsigned ms)
 {
   u32 t0;
-  int r;
+  int r, any_dongle;
 
   if (!started)
     return stopped && nspire_bt_stop_pending() ? -1 : 0;
@@ -1277,7 +1835,14 @@ int nspire_bt_glue_stop_within(unsigned ms)
   t0 = nspire_ticks();
   nspire_os_keypad_keep_off();
   bt_port_log("glue: bt stop begins (within %u ms): each step is in the live log before it runs", ms);
-  if (nspire_link_quiet_for_writes())
+  {
+    bt_port_info_t in;
+    bt_port_info(&in);
+    any_dongle = in.dongles_seen != 0;
+  }
+  /* (r19-bt: with no dongle ever attached the stop touches no USB: its markers, a dozen file writes, 441 ms on
+   * a CX, are not written) */
+  if (any_dongle && nspire_link_quiet_for_writes())
   {
     uint32_t n0 = n_live;   /* (the exit's: not one of the run's live writes, counted with the step lines) */
     live_write(clock_ms());
@@ -1305,7 +1870,8 @@ int nspire_bt_glue_stop_within(unsigned ms)
               (unsigned long)((u64)(nspire_ticks() - t0) * 1000 / NSPIRE_TICK_HZ),
               r < 0 && nspire_bt_stop_pending() ? "a callback in the OS" : r > 0 ? "memory left to the OS" : "clean",
               (unsigned long)stop_marks_n, (unsigned long)stop_marks_ms);
-  live_append(bt_port_log_recent(0));
+  if (any_dongle)
+    live_append(bt_port_log_recent(0));
   stop_marks = 0;
   nspire_os_keypad_keep_off();
   nspire_os_after_os_time();
@@ -1331,7 +1897,6 @@ void nspire_bt_glue_write_log(void)
 
   if (!started && !stopped)
     return;
-  live_remove();   /* (the run ends cleanly: the full log below says it all) */
   /* (only when there is something to read: a dongle was seen, or Bluetooth
    * has a problem; the pad log's Bluetooth lines say the rest) */
   bt_port_info(&in);
@@ -1343,7 +1908,7 @@ void nspire_bt_glue_write_log(void)
     return;
   /* (no heap taken: a memory shortage is what this log may have to show) */
   nspire_bt_glue_log_text(buf, sizeof(buf));
-  fprintf(f, "gpSP Bluetooth log\n%s\n\n", buf);
+  fprintf(f, "gpSP Bluetooth log\nbuild " NSPIRE_BUILD_GIT "\n%s\n\n", buf);
   bt_port_log_fwrite(f);
   if (beat_line[0])
     fprintf(f, "%s (the glue's last heartbeat)\n", beat_line);
@@ -1353,9 +1918,14 @@ void nspire_bt_glue_write_log(void)
   fputs("\n-- the port --\n", f);
   bt_port_diag(buf, sizeof(buf));
   fputs(buf, f);
+  write_attempts(f, buf, sizeof(buf), 0);
   fputc('\n', f);
   audio_seconds_write(f);
-  fclose(f);
+  {
+    int ok = !ferror(f);
+    if (fclose(f) == 0 && ok)
+      live_remove();
+  }
 }
 
 #endif

@@ -234,7 +234,9 @@ pad in xinput
 wait 1
 """ + P.held_peek("Pad_A", "a") + "wait 4\nquit\n")
     said = [text for _, text in osd(r)]
-    H.check(any("didn't start" in text for text in said), "hub, failed controller: its own message: %s" % said)
+    # (2026-12-02) a pipe's open timed out behind the hub: the message says to plug it straight in (it works there)
+    H.check(any("plug it straight in, not the hub" in text for text in said),
+            "hub, failed controller: its own message: %s" % said)
     H.check(PROBLEM not in said and REPLUG not in said, "hub, failed controller: no other message of it: %s" % said)
     H.check(P.p1(r, "a") == "A", "hub, failed controller: the next controller works: %s" % P.p1(r, "a"))
     H.check(not cycles(r) and not hub_drops(r), "hub, failed controller: no power restart: %s" % cycles(r))
@@ -1168,6 +1170,136 @@ quit
             (name, (sl[1] - sl[0]) / 10.0 if len(sl) == 2 else sl))
 
 
+def test_hub_wedge_on_bluetooth_page():
+    """(2026-12-04, later) A run of Dec 4 stopped (a freeze) on the Bluetooth page with the dongle and the
+    sound adapter on the dock, a controller connected by Bluetooth and the page searching, as controllers were
+    plugged into the dock: the first build whose menus restart a hub gone dead under the OS. That very sequence on
+    the PC: the hub's explore stuck with the page open, the restart from the page, the dongle offered again, the
+    page still answering (left with esc), the run exiting by itself."""
+    try:
+        import bt_tests as B
+    except Exception:
+        return
+    if not os.path.exists(B.BT_H):
+        return
+    r = H.Run("hub_wedge_bt_page").run(P.HEAVY + P.START_GAME + """pad sound serves
+pad port 1
+wait 1
+pad hub in
+wait 3
+pad in sound
+wait 4
+bt dongle in
+wait 3
+bt pad in switchpro Pro Controller
+wait 2
+""" + B.to_bluetooth() + """wait 3
+pad hub wedge
+wait 30
+bt dongle reoffer
+wait 6
+press esc
+press esc
+press esc
+wait 2
+quit
+""")
+    name = "the hub dead under the Bluetooth page"
+    restarts = [t for t, text in P.pad_log(r) if text.startswith("reenum cycle 10")]
+    H.check(len(restarts) == 1, "%s: one restart, from the page: %s" % (name, restarts))
+    H.check(any("hub: recovery: the hub is offered again" in line for line in padlog(r)), "%s: the hub is back" % name)
+    H.check(r.exit == 0, "%s: the run ended by itself (exit %s)" % (name, r.exit))
+
+
+TESTS.append(test_hub_wedge_on_bluetooth_page)
+
+
+def test_hub_quick_drop_logged():
+    """(2026-12-04, later: a DualSense and a Switch Pro didn't work wired on a dock, the brightness going up and down
+    with them) A wired controller on the hub gone within 4 s of its attach is said in the pad log with how long
+    it stayed and how many times that happened in the run (a controller that charges from the port, on a hub with no
+    power of its own, does it again and again; a pull by hand once), and the pad log is asked for. One that stayed
+    longer is not."""
+    r = H.Run("hub_quick_drop").run(P.START_GAME + """pad port 1
+wait 1
+pad hub in
+wait 3
+pad in dualsense
+wait 2
+pad out
+wait 6
+pad in dualsense
+wait 2
+pad out
+wait 6
+pad in xinput
+wait 8
+pad out
+wait 6
+quit
+""")
+    name = "a controller gone right after its attach"
+    lines = []
+    for line in padlog(r):      # (each is in the events and again in the milestones: once here)
+        if "ms after its attach" in line and line not in lines:
+            lines.append(line)
+    H.check(len(lines) == 2, "%s: said for the two that left within 4 s, not the one that stayed 8 s: %s" % (name, lines))
+    H.check(len(lines) == 2 and "(1 such in this run)" in lines[0] and "(2 such in this run)" in lines[1],
+            "%s: counted: %s" % (name, lines))
+    H.check(all("054c:0ce6" in line for line in lines), "%s: by its USB ids: %s" % (name, lines))
+
+
+TESTS.append(test_hub_quick_drop_logged)
+
+
+def test_hub_wedge_in_menus():
+    """(2026-12-04) The OS's explore stuck while the player is in the menus (controllers plugged into the
+    dock from them): with no USB drive in, the restart comes there too, 12-21 s after the flag stuck, and the hub
+    is back without going into the game. With a drive on the hub the menus still leave it (a save or a load of the
+    drive may come next): the restart comes once the game goes on."""
+    head = P.HEAVY + P.START_GAME + """pad sound serves
+pad port 1
+wait 1
+pad hub in
+wait 3
+pad in sound
+wait 5
+"""
+    r = H.Run("hub_wedge_in_menus").run(head + """press menu
+wait 1
+pad hub wedge
+wait 30
+quit
+""")
+    name = "the explore wedged in the menus"
+    stuck = [t for t, text in P.pad_log(r) if text.startswith("pad hub wedge")]
+    restarts = [t for t, text in P.pad_log(r) if text.startswith("reenum cycle 10")]
+    H.check(len(restarts) == 1, "%s: one restart, in the menus: %s" % (name, restarts))
+    if stuck and restarts:
+        dt = restarts[0] - stuck[0]
+        H.check(12.0 <= dt <= 21.0, "%s: the restart %.2f s after the flag stuck" % (name, dt))
+    log = padlog(r)
+    H.check(any("hub: recovery: the hub is offered again" in line for line in log), "%s: the hub is back" % name)
+    r = H.Run("hub_wedge_in_menus_drive").run(head + """pad in drive
+wait 3
+press menu
+wait 1
+pad hub wedge
+wait 30
+press esc
+wait 20
+quit
+""")
+    name = "the explore wedged in the menus, a drive on the hub"
+    stuck = [t for t, text in P.pad_log(r) if text.startswith("pad hub wedge")]
+    restarts = [t for t, text in P.pad_log(r) if text.startswith("reenum cycle 10")]
+    H.check(len(restarts) == 1 and stuck and restarts[0] - stuck[0] >= 30.0,
+            "%s: no restart in the menus, one once the game goes on: %s (stuck at %s)" % (name, restarts, stuck))
+
+
+TESTS.append(test_hub_wedge_in_menus)
+
+
 def test_hub_blip_still_dead():
     """A restart that brings nothing back (the model's 'cycle ignored'): the
     hub is not offered again within 40 s (the OS may finish a ~25 s explore
@@ -1306,14 +1438,17 @@ quit
 
 
 def test_hub_stale_due():
-    """The hub dies while the menus are open (no restart from the menus); it
-    is pulled and another, alive, put in before the game goes on: what was
-    due for the first is not done to the second."""
+    """The hub dies while the menus are open (no restart from the menus with a
+    drive on it: 2026-12-04, without one the menus restart it too); it is
+    pulled and another, alive, put in before the game goes on: what was due
+    for the first is not done to the second."""
     r = H.Run("hub_stale_due").run(P.START_GAME + """pad port 1
 wait 1
 pad hub in
 wait 2
 pad in xinput
+wait 2
+pad in drive
 wait 2
 pad hub blip 100
 press menu
@@ -1331,8 +1466,10 @@ wait 6
 """)
     name = "a recovery due, then another hub"
     H.check(not cycles(r) and not hub_said(r), "%s: no restart of the new hub: %s %s" % (name, cycles(r), hub_said(r)))
-    H.check(any("hub: the recovery due ends" in line for line in padlog(r)), "%s: the pad log says it ended: %s" %
-            (name, recover_lines(padlog(r))))
+    # (2026-12-04) pulling the hub takes the drive with it: the menus may then look at the due before the hub's
+    # leaving is seen, and find the devices' going ("not cut"): either way it ends, and nothing is cut
+    H.check(any("hub: the recovery due ends" in line or "not cut: its devices" in line for line in padlog(r)),
+            "%s: the pad log says it ended: %s" % (name, recover_lines(padlog(r))))
     H.check(P.p1(r, "a1") == "A", "%s: the new hub's controller works: %s" % (name, P.p1(r, "a1")))
 
 
@@ -1692,7 +1829,116 @@ quit
             "hub page: a controller the hub never saw is explained: %s" % said[-1:])
 
 
-TESTS += [test_hub_pull_stale, test_hub_page_unseen]
+def test_hub_page_quick_drop():
+    """(2026-12-11: wired controllers didn't work on a dock: each pad on it gone 1 to 6 s after
+    its attach, the page then saying only that no controller is on the hub) A controller gone from the hub within
+    4 s of its attach: the Controller page says what that may be (the hub short of power) while none is in; not
+    over the game (a pull by hand looks the same); not once a controller is in again."""
+    r = H.Run("hub_page_quick_drop").run(P.START_GAME + """pad port 1
+wait 1
+pad hub in
+wait 2
+pad in dualsense
+wait 1.5
+pad out
+wait 2
+press menu
+wait 0.3
+""" + P.CONTROLLER_PAGE + """wait 4
+pad in xinput
+wait 3
+press esc
+wait 0.5
+press esc
+wait 0.5
+press esc
+wait 1
+quit
+""")
+    said = [f.get("said", "") for _, v, f, _ in P.page_lines(r) if v == "hub"]
+    H.check(any("If you didn't unplug it, the hub is short of power" in s for s in said),
+            "hub page, a controller gone right after its attach: the hub's power named: %s" % said[-2:])
+    after = [f.get("said", "") for _, v, f, _ in P.page_lines(r) if v != "hub"]
+    H.check(not any("short of power" in s for s in after),
+            "hub page: not said once a controller is in again: %s" % after[-2:])
+    H.check(not [text for _, text in osd(r) if "power" in text],
+            "hub page: no toast for it: %s" % [text for _, text in osd(r)])
+
+
+TESTS += [test_hub_pull_stale, test_hub_page_unseen, test_hub_page_quick_drop]
+
+def test_hub_second_port_while_first_failed():
+    """TI discarded a device on port 1. A working pad on another port of
+    a hub that misses its change interrupt must still be found on time."""
+    r = H.Run("hub_second_port_while_first_failed").run(P.START_GAME + """pad port 1
+pad hub power self
+pad hub in
+wait 3
+pad hub dropdev switchpro
+wait 2
+pad hub deaf
+pad in dualsense
+wait 5
+""" + P.held_peek("Pad_A", "ready") + """wait 7
+quit
+""")
+    elapsed = P.plug_to(r, "pad in dualsense", "Controller connected (DualSense)")
+    H.check(elapsed is not None and elapsed <= 5, "second port while the first failed: %s s" % elapsed)
+    H.check(P.p1(r, "ready") == "A", "the controller on the other port delivers input")
+    H.check(not cycles(r), "finding the new controller leaves hub power on")
+    H.check(any("dropped" in line.lower() and "without offering" in line.lower() for line in padlog(r)),
+            "the OS gave up on the first port before the second pad joined")
+
+
+def test_hub_supply_off():
+    """Replay the CX II's 3809561 run. The OS dropped root VBUS with an
+    audio adapter on the dock. Only replugging the OTG adapter restored it."""
+    r = H.Run("hub_supply_off").run(P.START_GAME + """pad port 1
+pad hub in
+wait 2
+pad in sound
+wait 2
+pad reg b0000080 20
+wait 7
+press menu
+wait 0.3
+""" + P.CONTROLLER_PAGE + """wait 2
+press enter
+wait 2
+pad reg b0000080
+pad hub out
+wait 3
+pad port 1
+pad reg b0000080 10
+pad hub in
+wait 2
+pad in dualsense
+wait 2
+press esc
+wait 0.5
+press esc
+wait 0.5
+press esc
+wait 1
+""" + P.held_peek("Pad_B", "recovered") + "quit\n")
+    pages = P.page_lines(r)
+    toast = "Dock off. Plug OTG back in with one device."
+    H.check([text for _, text in osd(r)].count(toast) == 1 and
+            any('toast: "%s"' % toast in line for line in padlog(r)),
+            "the game and its saved log give the same recovery once")
+    H.check(any(v == "dock_power_off" and "Replug the OTG adapter" in f.get("said", "")
+                for _, v, f, _ in pages), "the Controller page gives the recovery when the dock lost power")
+    H.check(any(v == "nothing" for _, v, _, _ in pages) and pages[-1][1] == "working",
+            "the warning clears when the adapter is removed and the new pad is detected")
+    H.check(P.p1(r, "recovered") == "B", "controller input after restoring the dock")
+    readings = [line for _, line in P.pad_log(r) if line.startswith("reg b0000080 =")]
+    H.check(len(readings) == 3 and all(line.endswith("00000020") for line in readings[:2]),
+            "the OS's cutoff stays in place through a manual restart: %s" % readings)
+    H.check(not cycles(r) and not any("arbiter: power restart" in line for line in padlog(r)),
+            "gpSP leaves the OS's cutoff alone")
+
+
+TESTS += [test_hub_second_port_while_first_failed, test_hub_supply_off]
 
 TESTS += [test_hub_recovering_flag, test_hub_idle_sound_no_probe, test_hub_idle_sound_dead_probe, test_hub_dip_stall, test_hub_probe_hub_leaves, test_hub_dead_quit, test_hub_dip_drive, test_hub_dip_onchange, test_hub_dip_empty, test_hub_stuck_explore_alive, test_hub_flapping,
           test_hub_stale_due, test_hub_recovery_port_empty, test_hub_recovery_device_end, test_hub_back_late,

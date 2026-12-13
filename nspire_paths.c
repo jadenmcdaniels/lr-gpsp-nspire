@@ -563,6 +563,42 @@ static int ends_tns(const char *name)
   return n > 4 && !strcasecmp(name + n - 4, ".tns");
 }
 
+/* (r19-quiet) the .tns files this run made outside the saves folder (the file did not exist when it was opened
+ * to write: nspire_fswrap.c's fopen): the OS's list never had them. The last MADE_MAX (a name forgotten is
+ * looked up at the exit like any other: never a list left wrong). */
+#define MADE_MAX 16
+static uint32_t made[MADE_MAX];
+static unsigned made_n;
+
+static int made_here(const char *clean)
+{
+  uint32_t hash = name_hash(clean);
+  unsigned i;
+
+  for (i = 0; i < MADE_MAX && i < made_n; i++)
+    if (made[i] == hash)
+      return 1;
+  return 0;
+}
+
+void nspire_file_made(const char *path)
+{
+  char clean[600];
+  const char *slash;
+  struct stat st;
+
+  if (!path || !start_listed || !strncmp(path, "usb:", 4))
+    return;
+  nspire_normalize_path(clean, sizeof(clean), path);
+  slash = strrchr(clean, '/');
+  if (!slash || !ends_tns(slash + 1) || ((size_t)(slash - clean) == strlen(start_dir) &&
+                                         !strncasecmp(clean, start_dir, (size_t)(slash - clean))))
+    return;   /* (the saves folder's: the start's list says) */
+  if (made_here(clean) || stat(clean, &st) == 0)
+    return;
+  made[made_n++ % MADE_MAX] = name_hash(clean);
+}
+
 void nspire_file_gone(const char *path)
 {
   char clean[600], dir[600];
@@ -580,18 +616,29 @@ void nspire_file_gone(const char *path)
   if (!ends_tns(name))
     return;
   snprintf(dir, sizeof(dir), "%.*s", slash ? (int)(slash - clean) : 0, clean);
-  if (!start_listed || !slash || strcasecmp(dir, start_dir))
+  if (!start_listed || !slash)
   {
-    /* a .tns elsewhere (a game's folder, My Documents): not one the start
-     * listed, so the list is read again, as for a move */
+    /* (not known what the start listed) the list is read again, as for a move */
     if (!file_list_touched)
       snprintf(list_why, sizeof(list_why), "%.100s went", name);
     file_list_touched = 1;
     return;
   }
-  hash = name_hash(name);
-  if (!start_names || !bsearch(&hash, start_names, start_count, sizeof(hash), compare_u32))
-    return;   /* made in this run (a state, a log, a marker): the list never had it */
+  if (strcasecmp(dir, start_dir))
+  {
+    /* (r19-quiet) a .tns elsewhere (a game's folder, the Bluetooth key store's folder): one this run made there
+     * (nspire_file_made: a key store's new copy renamed into place) was never in the OS's list; any other is
+     * looked up at the exit as a saves folder's name is (there again: nothing changed). Was: the list read again
+     * at every such name, 7.7 s at a CX II's exit after the key store was saved once (its remove and rename). */
+    if (made_here(clean))
+      return;
+  }
+  else
+  {
+    hash = name_hash(name);
+    if (!start_names || !bsearch(&hash, start_names, start_count, sizeof(hash), compare_u32))
+      return;   /* made in this run (a state, a log, a marker): the list never had it */
+  }
   for (i = 0; i < gone_count; i++)
     if (!strcasecmp(gone[i], clean))
       return;
@@ -602,6 +649,27 @@ void nspire_file_gone(const char *path)
     return;
   }
   gone_count++;
+}
+
+/* (r19-usb-quit) A name renamed onto: there again (a state's replace puts
+ * the new file under the slot's name after setting the old one aside: the
+ * name went and came back, nothing for the exit to look up). 492b4be's CX:
+ * "file list looked at (unchanged: 7 name(s) looked at) 91". */
+void nspire_file_back(const char *path)
+{
+  char clean[600];
+  unsigned i;
+
+  if (!path || !gone_count || !strncmp(path, "usb:", 4))
+    return;
+  nspire_normalize_path(clean, sizeof(clean), path);
+  for (i = 0; i < gone_count; i++)
+    if (!strcasecmp(gone[i], clean))
+    {
+      free(gone[i]);
+      gone[i] = gone[--gone_count];
+      return;
+    }
 }
 
 int nspire_save_folder_had(const char *name)
@@ -622,6 +690,7 @@ const char *nspire_file_list_why(void)
 void nspire_file_list_untouch(void)
 {
   file_list_touched = 0;
+  made_n = 0;
   while (gone_count)
     free(gone[--gone_count]);
   list_why[0] = 0;

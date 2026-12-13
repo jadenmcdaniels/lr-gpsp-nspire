@@ -25,6 +25,8 @@ NBT = os.path.realpath(os.environ.get('BT_DIR', os.path.join(os.path.dirname(ROO
 BTSTACK = os.environ.get('BTSTACK', os.path.join(os.path.dirname(NBT), 'btstack'))
 SHIM = os.path.realpath(os.path.join(os.path.dirname(ROOT), 'nspire-usbshim'))
 PAD = os.path.realpath(os.path.join(os.path.dirname(ROOT), 'nspire-usbpad-pad'))
+if not os.path.exists(os.path.join(PAD, 'usbpad.h')):
+    PAD = os.path.realpath(os.path.join(os.path.dirname(ROOT), 'nspire-usbpad'))
 QEMU = os.environ.get('QEMU', 'qemu-arm')
 CALCS = {'cx2': (396.0, ''), 'cx192': (192.0, 'fill=90,write=5,word=5,writeback=36'),
          'cx': (132.0, 'fill=60,write=3,word=3,writeback=24')}

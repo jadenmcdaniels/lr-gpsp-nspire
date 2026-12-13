@@ -9,7 +9,9 @@
 #include "nspire_bluetooth.h"
 #include "nspire_bt_glue.h"
 #include "nspire_usbpad_glue.h"
+#include "nspire_padstatus.h"   /* (r19-usb: PADSTATUS_HUBPOWER_BT) */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef NSPIRE_NO_BT
@@ -20,7 +22,9 @@
 
 #define NOTE_MS     6000    /* the outcome of what was asked stays on the band this long */
 #define WAIT_MS     30000   /* a pairing or a connect with no word from the library: given up on */
-#define SEARCH_S    10      /* a search: Classic inquiry and LE scan */
+#define SEARCH_S    5       /* a search: Classic inquiry and LE scan (2026-12-02: 10 -> 5. A connect waits for the
+                             * TP-Link's inquiry to end (its Inquiry Cancel goes unanswered): the DualSense's paged
+                             * 7.9 s after it was asked, and the next try was stopped by enter at 0.6 s) */
 
 static struct
 {
@@ -43,13 +47,26 @@ static void addr_text(const uint8_t *a, char *out, unsigned size)
   snprintf(out, size, "%02X:%02X:%02X:%02X:%02X:%02X", a[0], a[1], a[2], a[3], a[4], a[5]);
 }
 
+/* "AA:BB:CC:DD:EE:FF", each part read as sscanf's "%x" reads it (strtoul, base 16: spaces before it, a sign,
+ * "0x"), a ':' right after each of the first five: 1 and the six bytes, else 0 and a as it was. Not sscanf:
+ * it links newlib's whole scanf with strtod, about 30 KB of code (as nspire_usbpad_glue.c's hex4, R6b). */
 static int addr_parse(const char *s, uint8_t *a)
 {
-  unsigned v[6], i;
-  if (sscanf(s, "%x:%x:%x:%x:%x:%x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) != 6)
-    return 0;
+  uint8_t v[6];
+  unsigned i;
   for (i = 0; i < 6; i++)
-    a[i] = (uint8_t)v[i];
+  {
+    char *end;
+    unsigned long n;
+    if (i && *s++ != ':')
+      return 0;
+    n = strtoul(s, &end, 16);
+    if (end == s)
+      return 0;
+    v[i] = (uint8_t)n;
+    s = end;
+  }
+  memcpy(a, v, sizeof(v));
   return 1;
 }
 
@@ -114,6 +131,8 @@ static int op_on(void)
 
 static void op_set_on(int on)
 {
+  if (on)
+    nspire_bt_glue_hub_release();   /* (r19-bt: the player asks: a held dongle is tried again) */
   nspire_bt_enabled = !!on;
   nspire_bt_glue_apply();
   pg.active = 0;
@@ -142,8 +161,13 @@ static void op_search(int start)
   }
   if (!ready())
     return;   /* (the band says why: op_status) */
-  if (nspire_bt_scan_start(SEARCH_S) != 0)
-    say("%s", "Can't search now. Try again in a moment.");
+  /* (r19-usb) more asked of the hub than it can pass on: only the player's own search (enter on Search) goes
+   * out; the page's (as it opens, 3, and again by itself, 2) not: the band says why */
+  if (start >= 2 && nspire_bt_glue_power_quiet())
+    return;
+  /* (r19-le) a search that can't start now waits and starts by itself (the band says for what); refused only
+   * when Bluetooth is not on, which the band already says */
+  (void)nspire_bt_scan_start(SEARCH_S);
 }
 
 static int signal_bars(int rssi)
@@ -180,6 +204,9 @@ static void fill(struct bt_device *o, const struct nspire_bt_device *d)
   o->signal = (s8)signal_bars(d->rssi);
   o->le = d->le;
   o->rssi = d->rssi;
+#if NSPIRE_BT_API_LEVEL >= 2
+  o->auto_reconnect = d->attempt == NSPIRE_BT_ATTEMPT_AUTO;
+#endif
 #if NSPIRE_BT_API_LEVEL >= 3
   o->what = d->kind <= NSPIRE_BT_KIND_MOUSE ? d->kind : BT_WHAT_NONE;   /* (the same order) */
 #else
@@ -252,8 +279,12 @@ static int start_connect(const char *address, int pairing)
 
   if (!addr_parse(address, a) || !ready())
     return 0;
+#if NSPIRE_BT_API_LEVEL < 4
   if (nspire_bt_scanning())
-    nspire_bt_scan_stop();   /* (the radio's for the connection now) */
+    nspire_bt_scan_stop();
+#endif
+  /* The connection manager owns the transition from discovery to paging.
+   * It can still see which radio operation is in flight when Enter is pressed. */
   name_of(find(a), a, name, sizeof(name));
   r = nspire_bt_connect(a);
   if (r == NSPIRE_BT_ENOMEM)
@@ -272,7 +303,11 @@ static int start_connect(const char *address, int pairing)
   }
   if (r != 0)
   {
-    say("Couldn't connect to %s.", name);
+    /* (r19-le: in words; a busy radio or a search no longer refuses: the library queues the connect) */
+    if (r == NSPIRE_BT_ESTATE)
+      say("%s", "Bluetooth isn't on yet.");
+    else
+      say("Couldn't connect to %s.", name);
     return 0;
   }
   memcpy(pg.addr, a, 6);
@@ -361,6 +396,10 @@ static const char *state_line(void)
 
   if (!nspire_bt_enabled)
     return NULL;
+  if (nspire_bt_glue_hub_held())
+    return "Hub lost power: use a powered hub.";
+  if (nspire_bt_glue_power_quiet())
+    return PADSTATUS_HUBPOWER_BT;
   bt_port_info(&in);
   st = nspire_bt_state();
   if (bt_port_state() == BT_PORT_FAILED || st == NSPIRE_BT_FAILED)
@@ -384,6 +423,8 @@ static const char *state_line(void)
   }
   if (in.firmware == 3)
     return "The dongle's firmware file is missing.";
+  /* (2026-12-04, later) no "Search waits for ...": Search searches. The library starts a search at once; what it still holds a moment for (a connect under way, a device
+   * calling in) the Search line's "Searching" covers. */
   return NULL;   /* (the Search line says "Searching"; a picked line's own word shows) */
 }
 
@@ -391,6 +432,14 @@ static const char *op_status(void)
 {
   unsigned seq;
   const char *note = nspire_bt_glue_note(&seq);
+
+  if (nspire_bt_enabled && nspire_usbhub_supply_off())
+  {
+    pg.note_seen = seq;
+    pg.active = 0;
+    pg.line[0] = 0;
+    return "Dock power off. Replug OTG with the dongle.";
+  }
 
   /* the library's word on what was asked (or on something else that happened) */
   if (seq != pg.note_seen)
@@ -433,6 +482,17 @@ static const char *op_status(void)
       say("%s", pg.pairing ? "No answer. Is it in pairing mode?" : "No answer. Is it on?");
     }
   }
+#if NSPIRE_BT_API_LEVEL >= 5
+  /* (2026-12-04) a paired Classic pad's connect listens for its call first (the library's NSPIRE_BT_LISTEN_MS, then it
+   * pages): what to press */
+  if (pg.active && nspire_bt_listening(pg.addr))
+  {
+    static char press[64];
+    const struct nspire_bt_device *d = find(pg.addr);
+    snprintf(press, sizeof(press), "Press its %s now.", nspire_bt_center_button(d ? d->name : ""));
+    return press;
+  }
+#endif
   if (pg.line[0] && (pg.active || now_ms() - pg.line_at < NOTE_MS))
     return pg.line;
   return state_line();

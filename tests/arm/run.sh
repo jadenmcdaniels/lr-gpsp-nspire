@@ -15,7 +15,7 @@
 # GPSP_TEST_JOBS=N (default half the CPUs): the builds and the runs N at a
 # time, every result said in this file's order; 1: one run at a time.
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" && cd "$(pwd -P)"   # (the real path: gpsp-host names its folders by it)
 QEMU=${QEMU:-$(command -v qemu-arm)}
 GBA_GAMES=${GBA_GAMES:-}
 [ -x "$QEMU" ] || { echo "no qemu-arm at $QEMU"; exit 1; }
@@ -25,7 +25,16 @@ JOBS=${GPSP_TEST_JOBS:-$(($(nproc) / 2))}
 # The tests and the check builds (below), all built side by side (builds.mk: one make's jobs; a build that
 # fails is said in the results, the main one stops the run).
 mkdir -p build
-make -s -f builds.mk -j"$JOBS" >/dev/null 2>&1
+# (tests/gate.sh builds the calculator program beside this run: main's perf, which mirrors its ELF, waits for it in
+# the Makefile, calc-elf-ready; the rest is built meanwhile)
+# (tests/gate.sh's pool of job slots, when there is one: make takes its jobs from it, and so does each run
+# below: start takes a slot, its subshell gives it back)
+if [ -n "${GPSP_JOBSERVER:-}" ]; then
+  exec 9<>"$GPSP_JOBSERVER"
+  make -s -f builds.mk >/dev/null 2>&1
+else
+  make -s -f builds.mk -j"$JOBS" >/dev/null 2>&1
+fi
 built() { [ "$(cat "build/built-$1.rc" 2>/dev/null)" = 0 ]; }   # NAME: that build made
 built main || { cat build/built-main.log 2>/dev/null; echo "build failed"; exit 1; }
 # The PC word check build (core-17's oracle, PCWORD_CHECK=1), for its run below.
@@ -63,11 +72,19 @@ failed=0
 rm -rf build/jobs
 mkdir -p build/jobs
 start() {
-  local id=$1
+  local id=$1 slot=
   shift
-  while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n; done
+  if [ -n "${GPSP_JOBSERVER:-}" ]; then
+    IFS= read -r -n 1 -u 9 slot
+  else
+    while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n; done
+  fi
   ( t0=$(date +%s.%N); "$@" > "build/jobs/$id.out" 2>&1; echo $? > "build/jobs/$id.tmp"
+    [ -z "$slot" ] || printf '%s' "$slot" >&9
     awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN { printf "%.1f\n", b - a }' > "build/jobs/$id.secs"
+    # (and the CPU it took: user and system, its children's)
+    times > "build/jobs/$id.times"
+    tail -1 "build/jobs/$id.times" | awk '{ for (i = 1; i <= 2; i++) { split($i, a, /[ms]/); c += a[1] * 60 + a[2] } printf "%.1f\n", c }' > "build/jobs/$id.cpu"
     mv "build/jobs/$id.tmp" "build/jobs/$id.rc" ) &
 }
 finish() {

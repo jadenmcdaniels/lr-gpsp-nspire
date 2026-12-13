@@ -61,6 +61,7 @@
 #include "nspire_places.h"
 #include "nspire_bluetooth.h"
 #include "nspire.h"
+#include "nspire_usbquiet.h"
 
 #if defined(NSPIRE_LIBRETRO)
 /* Advanced > Link speed: nspire_link_speed.c owns it (the fast link); this weak one is for builds without that file. */
@@ -1219,7 +1220,15 @@ s32 save_game_config_file()
 
 s32 save_config_file()
 {
+  nspire_usb_quiet_settings_done();   /* (r19-quiet: one that waited is written now) */
   return nspire_config_save();
+}
+
+/* (r19-quiet) the band's word while a menu's act waits for the USB tree (nspire_usbquiet.c) */
+void nspire_usb_quiet_band(const char *text)
+{
+  ui_footer_status(text, UI_TEXT);
+  ui_present();
 }
 
 #else
@@ -2174,8 +2183,8 @@ u32 menu(u16 *original_screen)
    * was: the others took enter, an arrow, enter); one with more (a range) between chevrons, by the arrows. */
   #define CYCLE_MAX 4
   u8 *frameskip_options[] = { "Auto", "Manual", "Off" };
-  u8 *brightness_options[] = { "System", "1/10", "2/10", "3/10", "4/10", "5/10",
-   "6/10", "7/10", "8/10", "9/10", "10/10" };
+  u8 *brightness_options[] = { "System", "1/20", "2/20", "3/20", "4/20", "5/20", "6/20", "7/20", "8/20",
+   "9/20", "10/20", "11/20", "12/20", "13/20", "14/20", "15/20", "16/20", "17/20", "18/20", "19/20", "20/20" };
   /* (r19: every value of a tile fits a third of the width, so its page is three across: "Wireless adapter"
    * was longer) */
   u8 *link_device_options[] = { "Auto", "Wireless", "Cable", "Cable, exact" };
@@ -3120,7 +3129,13 @@ u32 menu(u16 *original_screen)
   video_resolution_small();
   menu_get_clock_speed();
   set_clock_speed();
-  save_config_file();
+  /* (r19-quiet) the settings, the player's: while the USB tree is busy they wait in memory, and the game's frames
+   * write them once it is quiet, QUIET_ACT_MAX_MS at the most (nspire_host_main.c save_job_frame); the next
+   * menu's close or the exit, if sooner (nspire_usbquiet.h). The game goes on at once. */
+  if (nspire_usb_quiet_for_writes())
+    save_config_file();
+  else
+    nspire_usb_quiet_settings_later();
 
   return return_value;
 }

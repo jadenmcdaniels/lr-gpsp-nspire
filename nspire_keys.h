@@ -153,6 +153,12 @@ void keys_add_default_if_free(key_binding bindings[NUM_ACTIONS][KEY_SLOTS], int 
 /* Whether an action before 'end' has key in a binding (as its key or the
  * one held with it). */
 int keys_key_used(key_binding bindings[NUM_ACTIONS][KEY_SLOTS], unsigned key, int end);
+/* Settings > Controller: 1 swaps the controller's A and B (Pad A, the right face button, and Pad B, the bottom
+ * one). It changes which controller button a GBA button's DEFAULT is (and so the menus' confirm and back, which
+ * are the A and B buttons there); a button the player bound by hand keeps what it was bound to. */
+extern int nspire_pad_swap_ab;
+/* The controller key that does a face button's default job: key itself, or the other one when swapped. */
+unsigned keys_pad_face(unsigned key);
 /* A key's name, or NULL for a key that doesn't exist. */
 const char *key_name(unsigned key);
 /* Arrows and the touchpad click can't be bound: they always move. */

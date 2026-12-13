@@ -106,8 +106,8 @@ int bind_shown(int action, int pad, key_binding out[KEY_SLOTS])
     if (bind_in_view(key_bindings[action][s], pad))
       out[n++] = key_bindings[action][s];
   if (pad && !n && !IS_TURBO(action) && bind_rows[row].pad_default && !has_pad_binding(action) &&
-      !pad_key_bound(bind_rows[row].pad_default))
-    out[n++].key = bind_rows[row].pad_default;
+      !pad_key_bound(keys_pad_face(bind_rows[row].pad_default)))
+    out[n++].key = keys_pad_face(bind_rows[row].pad_default);   /* (A and B swapped: the other one's) */
   return n;
 }
 

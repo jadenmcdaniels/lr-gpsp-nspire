@@ -21,6 +21,7 @@
 #include "nspire_drive_saves.h"
 #include "nspire_dialog.h"
 #include "nspire_keys.h"
+#include "nspire_usbquiet.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -1219,6 +1220,10 @@ void nspire_backup_drop_job_for_test(void)
 /* A save being written, written now (as it was before: no interrupts on). */
 void nspire_backup_finish(void)
 {
+  /* (r19-quiet) the rest at once (a menu, a load, the exit): while the USB tree is busy, after a wait of
+   * QUIET_ACT_MAX_MS at the most (nspire_usbquiet.h; at the exit nothing waits) */
+  if (bj.step && !nspire_usb_quiet_for_writes())
+    (void)nspire_usb_quiet_wait("the game's save", 0);
   while (bj.step)
     backup_job_step(0);
 }
@@ -1231,6 +1236,12 @@ int nspire_backup_busy(void)
 /* At a frame's end (nspire_host_main.c save_job_frame): the next part. */
 void nspire_backup_step(void)
 {
+  /* (r19-quiet) its file parts only while the USB tree is quiet (nspire_usbquiet.h): the copy waits in memory */
+  if (bj.step && nspire_backup_next_is_file() && !nspire_usb_quiet_for_writes())
+  {
+    nspire_usb_quiet_held(QW_GAMESAVE);
+    return;
+  }
   if (bj.step)
     backup_job_step(1);
 }
@@ -1259,6 +1270,13 @@ void update_backup(void)
      * finished at once here, the interrupts masked (its OS calls back to back, the sound's queue unserved) */
     if (bj.step)
       return;
+    /* (r19-quiet) not begun while the USB tree is busy: due again at the next frame (the save memory is the
+     * game's own, nothing to keep meanwhile) */
+    if (!nspire_usb_quiet_for_writes())
+    {
+      nspire_usb_quiet_held(QW_GAMESAVE);
+      return;
+    }
     if (!backup_job_start(nspire_compress_saves))
     {
       bk_in_game = 1;

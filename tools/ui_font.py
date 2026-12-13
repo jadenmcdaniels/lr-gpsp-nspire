@@ -22,7 +22,10 @@ centred in the widest digit's cell, so counters and times don't jitter.
 Characters: ASCII 32-126, plus a few drawn from control codes (see
 nspire_ui.h): ellipsis, middle dot, single angle quotes, arrows. The big
 words' cuts have no small letters (they are only ever set in capitals):
-codes 32-96.
+codes 32-96. Nor have the two the menus and the OSD draw with (small,
+small_strong: "upper", 32-96 and 123-126): since r19 nspire_ui.c's code_of
+sets every small letter as its capital, so theirs were never drawn (-2.6 KB
+of the program's data).
 """
 import os
 import sys
@@ -54,8 +57,8 @@ SLOTS = [
     ("body", "regular", ("em", 13), 0, 0, -0.50, "all", 2),
     ("body_strong", "medium", ("em", 13), 0, 0, -0.70, "all", 2),
     # labels, key names, speed over the game
-    ("small", "regular", ("em", 12), 0, 0, -0.60, "all", 2),
-    ("small_strong", "medium", ("em", 12), 0, 0, -0.75, "all", 2),
+    ("small", "regular", ("em", 12), 0, 0, -0.60, "upper", 2),
+    ("small_strong", "medium", ("em", 12), 0, 0, -0.75, "upper", 2),
     # in-game OSD banners & toasts (must fit 50-char notices inside 286 px)
     ("osd", "medium", ("em", 11), 0, 0, -0.65, "all", 2),
 ]
@@ -65,6 +68,8 @@ DIGITS = [ord(c) for c in "0123456789"]
 
 
 def codes_of(charset):
+    if charset == "upper":   # no small letters (code_of draws their capitals)
+        return list(EXTRA) + list(range(32, 97)) + list(range(123, 127))
     return list(EXTRA) + list(range(32, 97 if charset == "caps" else 127))
 
 

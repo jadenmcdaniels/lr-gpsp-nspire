@@ -8,7 +8,7 @@
 # Each run has its own copy of documents/ (it writes saves there) and its own
 # checksum file, so the two don't touch each other.
 set -eu
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" && cd "$(pwd -P)"   # (the real path: gpsp-host names its folders by it)
 USBMS_DIR=${USBMS_DIR:-../../../nspire-usbms}
 BUILD=${GPSP_TEST_BUILD:-build}
 work="$BUILD/drive-work"

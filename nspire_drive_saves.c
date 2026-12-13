@@ -7,6 +7,7 @@
 #include "nspire_states.h"
 #include "nspire_drive.h"
 #include "nspire_drive_saves.h"
+#include "nspire_usbquiet.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -344,6 +345,13 @@ void nspire_saves_sync(int may_open)
 {
   if (!ours())
     return;
+  /* (r19-quiet) the drive is on the USB tree: not while it is busy (nspire_usbquiet.h); the states to copy stay
+   * listed (PENDING), the next menu, the game's leaving or the exit copies them */
+  if (!nspire_usb_quiet_for_writes())
+  {
+    nspire_usb_quiet_held(QW_OTHER);
+    return;
+  }
   if (nspire_saves_on != PLACE_DRIVE)
     pending_n = 0;
   else if (!(may_open ? nspire_drive_ready() : nspire_drive_ready_now()))

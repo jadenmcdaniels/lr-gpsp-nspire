@@ -9,11 +9,18 @@
 # tests/arm builds its copies of these files for ui_bench and libbench the
 # same way. Bluetooth's glue and page are cold too (its per-frame sites
 # call nothing without a dongle: nspire_bt_glue.h NSPIRE_BT_IDLE).
+# r19-size: the states, the in-game save, the settings, the paths, cheats,
+# brightness and the game list's order too: file and OS calls between
+# their few loops (the packing is nspire_fastdeflate.c's and zlib's, which
+# keep their flags); per frame only a check or two (update_backup, a
+# save's next part). -14.6 KB of code, -8.6 KB of the .tns; libbench's
+# paths within its noise.
 COLD_C := gui nspire_ui_screens nspire_dialog nspire_controls nspire_bind \
   nspire_save_manager nspire_rom_manager nspire_loading nspire_padpage nspire_drive_page \
   nspire_audio_page nspire_exit nspire_padlog nspire_devices nspire_drive_saves \
   nspire_bt_glue nspire_bt_page newlib_qsort newlib_strstr nspire_usbcycle nspire_link_speed \
-  nspire_selfstore nspire_drive
+  nspire_selfstore nspire_drive nspire_latency nspire_states nspire_backup nspire_config nspire_paths \
+  nspire_cheats nspire_brightness nspire_game_list nspire_usbquiet
 COLD_DRIVERS := drive_msc drive_usbms drive_os audio_uac
 
 # The rest of the frontend is -O2 (no LTO either; r16's

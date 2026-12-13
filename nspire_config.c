@@ -29,7 +29,9 @@
  *           each key | held key << 8
  *   58-61   auto-increment, save on exit, load on start, CPU speed
  *   62      the FPS counter (0 off, 1 on, 2 detailed)
- *   63      screen brightness (0 the calculator's own, 1-10)
+ *   63      screen brightness (0 the calculator's own, 1-10 in builds before
+ *           2026-11-24; since then BRIGHT20_MARK and 0-20 in the low bits: a
+ *           word without the mark is a level of ten, read as twice it)
  *   64-65   the key bindings of actions 20-21 (brightness up, down)
  *   66      compress saves (1, the default) or not
  *   67      fast forward's top speed in tenths (11-100: 1.1x-10.0x), 0
@@ -53,6 +55,8 @@
  *           up to Turbo Select), as 38-57 (since 2026-11-12; files of 72
  *           words have the old turbo: words 69-70 are turned into turbo
  *           bindings, keys_turbo_from_old)
+ *
+ *   69 bit 9 (r19) Settings > Controller's swap of the pad's A and B (1 swapped; 0 or absent: as marked).
  *
  * Files from older builds, and from the first QoL build ("QOL1", without
  * words 63-65), start with the 320x214 picture: older builds showed it
@@ -131,6 +135,10 @@
  * is never on (nspire_sram_start), and a run with it on that didn't end
  * turns it off and saves that (the marker file). */
 #define SRAM_ON_MARK 0x00000100u
+/* Word 69 bit 9 (r19): Settings > Controller's A and B swap (nspire_keys.h); older files and builds: 0, off. */
+#define PAD_SWAP_BIT 0x00000200u
+/* Word 63: brightness in 20 steps (level in bits 0-4); without it, the old ten. */
+#define BRIGHT20_MARK 0x20000000u
 
 u32 nspire_auto_increment = 1;
 u32 nspire_save_on_exit = 1;
@@ -525,7 +533,8 @@ s32 nspire_config_load(void)
   nspire_link_speed = qol == 3 ? (o[68] >> 8) & 1 : LINK_SPEED_AUTO;
   if (qol >= 2)
   {
-    nspire_brightness = o[63] % (BRIGHTNESS_LEVELS + 1);
+    nspire_brightness = (o[63] & BRIGHT20_MARK) ? (o[63] & 31) % (BRIGHTNESS_LEVELS + 1) :
+                        nspire_brightness_from_ten(o[63]);
     for (i = FIRST_ACTIONS; i < QOL2_ACTIONS; i++)
     {
       key_bindings[i][0] = binding_unpack(o[64 + i - FIRST_ACTIONS] & 0xFFFF);
@@ -568,6 +577,8 @@ s32 nspire_config_load(void)
     made = keys_turbo_from_old(key_bindings, keys_old_turbo_mask(old_turbo_choice), old_key);
     log_turbo_migration("settings", old_turbo_choice, old_key, made);
   }
+  nspire_pad_swap_ab = (qol == 3 && words >= CONFIG_WORDS && (o[69] & 0xFF000000u) == SRAM_MARK &&
+                        (o[69] & SRAM_ON_MARK) && (o[69] & PAD_SWAP_BIT)) ? 1 : 0;
   nspire_sram_code = (qol == 3 && words >= CONFIG_WORDS &&
                       (o[70] & TURBO_BINDINGS_MARK) &&
                       (o[69] & 0xFF000000u) == SRAM_MARK && (o[69] & SRAM_ON_MARK)) ? (o[69] & 1) : 1;
@@ -644,11 +655,11 @@ static int write_global_file(void)
   o[60] = nspire_load_on_start;
   o[61] = cpu_speed_word(nspire_cpu_speed);
   o[62] = nspire_fps_overlay;
-  o[63] = nspire_brightness;
+  o[63] = BRIGHT20_MARK | (nspire_brightness % (BRIGHTNESS_LEVELS + 1));
   o[66] = nspire_compress_saves % 2;
   o[67] = nspire_ff_max < NSPIRE_FF_UNLIMITED ? nspire_ff_max + 11 : 0;
   o[68] = nspire_link_device % LINK_DEVICES | (nspire_link_speed % LINK_SPEEDS) << 8;
-  o[69] = SRAM_MARK | SRAM_ON_MARK | (nspire_sram_code & 1);
+  o[69] = SRAM_MARK | SRAM_ON_MARK | (nspire_sram_code & 1) | (nspire_pad_swap_ab ? PAD_SWAP_BIT : 0);
   o[70] = TURBO_MARK | TURBO_BINDINGS_MARK | (old_turbo_choice % OLD_TURBO_CHOICES) |
           ((nspire_turbo_speed % TURBO_SPEEDS) << 8);
   o[71] = AUTOSAVE_MARK | (nspire_autosave % AUTOSAVE_CHOICES) | ((nspire_autosave_new_slot & 1) << 4) |

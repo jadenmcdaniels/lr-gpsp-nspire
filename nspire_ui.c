@@ -353,8 +353,18 @@ static int layout(int x64, int y, const char *s, const struct ui_font *f, u16 co
   return pen;
 }
 
+#if defined(NSPIRE_HOST)
+/* A test hook of the PC build (tests/host/host_hw.c, GPSP_HOST_TEXTS): every text drawn, so that the tests can see
+ * the words on a screen, which its pictures alone don't say. Not in the calculator's build. */
+void host_ui_text(const char *s) __attribute__((weak));
+#endif
+
 int ui_text(int x, int y, const char *s, const struct ui_font *f, u16 color)
 {
+#if defined(NSPIRE_HOST)
+  if (host_ui_text)
+    host_ui_text(s);
+#endif
   return (layout(x * 64, y, s, f, color, 1) + 32) >> 6;
 }
 

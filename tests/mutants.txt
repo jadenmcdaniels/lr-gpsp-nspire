@@ -1,0 +1,122 @@
+# tests/mutants.py's mutations of the frontend: "ID FILE KIND", then "- " the text (once in FILE), "+ " what
+# replaces it (\n: a line break). KIND: string (what the player sees), compare, constant, return (an early one).
+M01 nspire_drive_saves.c string
+- nspire_game_drive_base(rom_path, "states", base
++ nspire_game_drive_base(rom_path, "statez", base
+M02 nspire_drive_saves.c string
+- "No USB drive: saves on the calculator"
++ "No USB drive: saves on the calculatr"
+M03 nspire_drive_saves.c string
+- "Calculator's save was newer: drive updated"
++ "Calculator's save was newer: drive update"
+M04 nspire_drive_saves.c string
+- "Saves are on the USB drive again"
++ "Saves are on the USB drive"
+M05 nspire_save_manager.c string
+- keys[n++] = "Delete";
++ keys[n++] = "Delet";
+M06 nspire_save_manager.c string
+- d.first = "No, keep it";
++ d.first = "No, keep";
+M07 nspire_rom_manager.c string
+- kind == ROM_GBZ ? "GBZ"
++ kind == ROM_GBZ ? "GZB"
+M08 nspire_rom_manager.c string
+- working_verb = compress ? "Compressing"
++ working_verb = compress ? "Compresing"
+M09 nspire_drive_page.c string
+- "No GBA games or folders here"
++ "No GBA games here"
+M10 nspire_host_main.c string
+- nspire_osd_message("All 1000 slots are used");
++ nspire_osd_message("All 100 slots are used");
+M11 nspire_host_main.c string
+- nspire_osd_message("Loaded slot %d", slot + 1);
++ nspire_osd_message("Loaded slot %d", slot);
+M12 nspire_usbpad_glue.c string
+- "Hub lost power, restarted it. A powered hub helps"
++ "Hub lost power, restarted it"
+M13 nspire_cheats.c string
+- "From the calculator", skipped
++ "From calculator", skipped
+M14 nspire_cheats.c constant
+- #define CODES_MAX 160
++ #define CODES_MAX 16
+M15 nspire_exit.c constant
+- #define EXIT_TRAIL_KEEP    48
++ #define EXIT_TRAIL_KEEP    8
+M16 nspire_frameskip.c constant
+- #define AUTO_LOW  58
++ #define AUTO_LOW  50
+M17 nspire_states.c constant
+- #define KEPT_PICTURES 12
++ #define KEPT_PICTURES 2
+M18 nspire_backup.c constant
+- #define WRITE_BACKUP_DELAY 10
++ #define WRITE_BACKUP_DELAY 1
+M19 nspire_states.c constant
+- #define SJ_QUEUE 4
++ #define SJ_QUEUE 1
+M20 nspire_keys.c compare
+- if (++turbo_frame[i] >= 60)
++ if (++turbo_frame[i] >= 61)
+M21 nspire_config.c compare
+- if (nspire_rom_buffer_size_choice < 2)
++ if (nspire_rom_buffer_size_choice < 1)
+M22 nspire_config.c compare
+- else if (nspire_rom_buffer_size_choice > 32)
++ else if (nspire_rom_buffer_size_choice > 33)
+M23 nspire_config.c compare
+- if (has_settings && version < 5)
++ if (has_settings && version < 4)
+M24 nspire_zip.c compare
+- if (tail_size < 22 ||
++ if (tail_size < 2 ||
+M25 nspire_osd.c compare
+- if (n > 3 && !strcmp(text + n - 3, "..."))
++ if (n > 30 && !strcmp(text + n - 3, "..."))
+M26 nspire_loading.c compare
+- if (can < 0)
++ if (can < -1)
+M27 nspire_sram.c compare
+- if (pages > SRAM_PAGES)
++ if (pages >= SRAM_PAGES)
+M28 nspire_gbz.c compare
+- if (gbz_load_ahead >= GBZ_PAGE_SIZE)
++ if (gbz_load_ahead > GBZ_PAGE_SIZE)
+M29 nspire_drive_saves.c return
+- static void keep_top(void)\n{
++ static void keep_top(void)\n{\n  return;
+M30 nspire_save_manager.c return
+- static void copy_act(void)\n{
++ static void copy_act(void)\n{\n  return;
+M31 nspire_exit.c return
+- static void trail_remove(void)\n{
++ static void trail_remove(void)\n{\n  return;
+M32 nspire_rom_manager.c return
+- static void remove_leftovers(void)\n{
++ static void remove_leftovers(void)\n{\n  return;
+M33 nspire_backup.c return
+- static void drive_forget(void)\n{
++ static void drive_forget(void)\n{\n  return;
+M34 nspire_frameskip.c return
+- void nspire_fps_overlay_reset(void)\n{
++ void nspire_fps_overlay_reset(void)\n{\n  return;
+M35 nspire_game_list.c return
+- qsort(names, count, sizeof(char *), compare_names);
++ (void)compare_names;
+M36 nspire_drive_saves.c compare
+- slot >= STATE_SLOTS || !view() || !states_drive_exists(slot))
++ slot >= STATE_SLOTS || !view() || states_drive_exists(slot))
+M37 nspire_exit.c constant
+- #define RELEASE_MS   1500
++ #define RELEASE_MS   150
+M38 nspire_frameskip.c constant
+- #define RO_SECONDS 8
++ #define RO_SECONDS 4
+M39 nspire_states.c constant
+- #define MENU_NOTES 24
++ #define MENU_NOTES 4
+M40 nspire_cheats.c constant
+- #define FILE_CODES_MAX 400
++ #define FILE_CODES_MAX 40

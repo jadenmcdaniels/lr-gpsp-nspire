@@ -1,12 +1,61 @@
-# gpSP for the TI-Nspire CX and CX II: version 2.0 beta
+# gpSP for the TI-Nspire CX and CX II: version 2.0 beta 3
 
-Version 2.0 beta is the build the About screen calls r19. It runs on the TI-Nspire CX, CX CAS and CX II
-under Ndless.
+Version 2.0 beta 3 is the build the About screen calls r19. It runs on the TI-Nspire CX, CX CAS and CX II
+under Ndless. (2.0 beta was the first one released; 2.0 beta 2 was never released on its own, and its
+changes are listed below with this one's.)
 
 **This is a beta.** Everything below passes the PC tests (`tests/gate.sh`) and has run on a CX CAS and a CX II,
-but not in every combination of devices. The least proven part is Bluetooth with a USB hub (the dongle
-on a hub beside a controller, a drive or a sound adapter): use the dongle alone on the OTG adapter when you
-can, and report a freeze with the log files gpSP leaves in zgpSP_files.
+but not in every combination of devices. Report a freeze with the log files gpSP leaves in zgpSP_files.
+
+## Wired controllers, sound and the USB hub
+
+A wired controller has to be plugged straight into the OTG adapter. On a USB hub with no power of its own,
+the calculator's port can't power the hub and a controller (most controllers charge their battery from it):
+the controller connects, then drops a few seconds later, and the Controller page says so. For sound and a
+controller at the same time, use a Bluetooth controller: the Bluetooth dongle and the USB sound adapter on
+the hub (or Bluetooth headphones).
+
+## New in 2.0 beta 3
+
+- Lower input latency. Classic Bluetooth controllers are polled every 7.5 ms and taken out of their
+  power-saving mode once they are set up; Bluetooth LE controllers every 7.5 ms too. The buttons are read
+  again at the moment the game reads them, and the controllers are served while gpSP waits for the next
+  frame, wired ones too.
+- Latency in the logs: every 10 s of play, a line per controller in gpsp_pad.txt.tns and gpsp_bt.txt.tns
+  (reports a second, the gaps between them, and how long a press takes to reach the game), written when
+  gpSP quits.
+- Bluetooth: Search starts at once and enter on Search always searches; a paired controller comes back when
+  you press its center button, and the message names that button (PS button, Xbox button, Home button);
+  a third controller is refused at once; LE controllers pair with Secure Connections; a dongle that is
+  stuck ("radio busy") is restarted by itself and the connect goes on. Remembered headphones reconnecting
+  no longer keep controllers from being found.
+- USB hub: a hub the calculator's OS stops looking at is restarted from the menus too, controllers missed
+  on a hub are found again, and the Controller page warns when the devices on a hub without its own power
+  ask for more current than it can give.
+- Nothing is written to the calculator's files while a USB device is coming or going; the log files
+  survive a reset; the Bluetooth log says what was on every 10 s in the menus.
+- Settings: brightness in 20 steps; A and B can be swapped on controllers (Controller page); a page of
+  nine tiles fills the screen.
+- Cheats are read from a write-protected USB drive too.
+- The program is 30 KB smaller and uses 291 KB less memory at rest.
+
+## New in 2.0 beta 2 (not released on its own)
+
+- Bluetooth: the dongle's start is gentler. Nothing is asked of it for 1.5 s after it is plugged in, and
+  nothing is written to the calculator's files while it starts. A quit with no dongle writes no Bluetooth
+  files.
+- Bluetooth LE controllers: one that has lost its pairing with the calculator (a pad pairs with one host
+  at a time) is paired again when you connect it, instead of being retried in a loop; the 8BitDo Ultimate
+  2's buttons over Bluetooth; 20 s for an LE controller to set up.
+- USB: the 8BitDo Ultimate 2's receiver with its controller off is named as that and left alone, and the
+  controller coming on is not taken for an unplug.
+- CX II: a USB port left suspended by a device plugged in before gpSP started is woken up.
+- CX: an Xbox 360 type (X-input) controller is opened in the order the CX's OS needs, and the controller
+  log says each step of its attach.
+- Quitting writes only the diagnostic files that have something to say, so a quit is quicker.
+- The last three have not been tried on a calculator yet.
+
+## Everything it does
 
 The menus are described screen by screen in `docs/ui/r19.txt`; the Bluetooth, USB drive, USB sound and
 seamless USB port details are in `docs/bluetooth.txt`, `docs/usb-drive.txt`, `docs/usb-audio.txt` and

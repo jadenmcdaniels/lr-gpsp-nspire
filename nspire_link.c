@@ -62,6 +62,7 @@ int nspire_usbpad_other_device(void) __attribute__((weak));
 int nspire_usbpad_os_stuck(void) __attribute__((weak));
 #include "nspire_padlog.h"
 #include "nspire_audio.h"
+#include "nspire_usbquiet.h"
 
 #define LINK_MAGIC    0x4b4c5047   /* "GPLK" */
 /* The hello's version field: 1 in every build, forever (the hello's
@@ -486,6 +487,11 @@ static int last_written;   /* this run wrote the ring (check_last_run leaves it 
 static void last_flush(void)
 {
   last_flushed_at = nspire_ticks();
+  if (recent_len && !nspire_usb_quiet_for_writes())
+  {
+    nspire_usb_quiet_held(QW_LINKRING);   /* (r19-quiet: the ring's next write; its oldest lines go as ever) */
+    return;
+  }
   if (recent_len)
   {
     write_small("gpsp_link_last.txt.tns", recent_text, recent_len);
@@ -697,7 +703,7 @@ static void rotate_logs(void)
  * it never came: the main task stopped after the marker, in the hand-back
  * or in the OS's file call (keys dead after quitting, on both calculators
  * in SEAM1). */
-static void check_last_exit(const char *marker)
+static int check_last_exit(const char *marker)
 {
   char path[600], after[2000], want[60];
   unsigned clock = (unsigned)strtoul(marker + 15, NULL, 10);
@@ -706,7 +712,7 @@ static void check_last_exit(const char *marker)
   char *nl;
 
   if (!strstr(marker, "after the hand-back: " EXIT_AFTER_FILE " follows"))
-    return;
+    return 0;
   nspire_save_file(path, sizeof(path), EXIT_AFTER_FILE);
   f = fopen(path, "rb");
   if (f)
@@ -722,7 +728,7 @@ static void check_last_exit(const char *marker)
     nspire_link_log("the last run's exit: its marker (clean at clock %u s) said %s follows, and %s: its main task "
                     "stopped after the marker (in the hand-back or the OS's file call)", clock, EXIT_AFTER_FILE,
                     n ? "it is an older run's" : "it is missing");
-    return;
+    return 1;
   }
   while (*nl == '\n')
     nl++;
@@ -748,11 +754,13 @@ static void check_last_exit(const char *marker)
       more = next;
     }
   }
+  return 0;
 }
 
 /* The last run's marker and last events, before this run's first write:
  * "running" means gpSP never got to say "clean". */
-static void check_last_run_report(void);
+static int check_last_run_report(void);
+static int check_last_run_read(void);
 static void check_last_run(void)
 {
   char ring[600];
@@ -769,7 +777,22 @@ static void check_last_run(void)
   remove(ring);
 }
 
-static void check_last_run_report(void)
+/* (r19-usb-quit) once a run; 1: the last run's marker said it did not end
+ * ("running"), or its after-the-hand-back file is missing or an older
+ * run's: something the log must keep before this run's marker replaces it */
+static int last_run_checked, last_run_notable;
+
+static int check_last_run_report(void)
+{
+  if (!last_run_checked)
+  {
+    last_run_checked = 1;
+    last_run_notable = check_last_run_read();
+  }
+  return last_run_notable;
+}
+
+static int check_last_run_read(void)
 {
   /* EXIT-R4: the clean marker (its exit lines: ~1.5 KB; with 2026-11-11's
    * picture lines ~4.5 KB). Only "after the hand-back" is looked for, and it
@@ -783,17 +806,14 @@ static void check_last_run_report(void)
   nspire_save_file(path, sizeof(path), "gpsp_link_run.txt.tns");
   f = fopen(path, "rb");
   if (!f)
-    return;
+    return 0;
   n = fread(text, 1, sizeof(text) - 1, f);
   fclose(f);
   text[n] = 0;
   if (!strncmp(text, "clean at clock ", 15))
-  {
-    check_last_exit(text);
-    return;
-  }
+    return check_last_exit(text);
   if (strncmp(text, "running", 7))
-    return;
+    return 0;
   while (n && (text[n - 1] == '\n' || text[n - 1] == '\r'))
     text[--n] = 0;
   nspire_link_log("the last run did not exit cleanly (its marker: %s); its last events follow", text);
@@ -802,7 +822,7 @@ static void check_last_run_report(void)
   if (!f)
   {
     nspire_link_log("  (no gpsp_link_last.txt.tns: it ended before the first write of that ring)");
-    return;
+    return 1;
   }
   n = fread(last, 1, RECENT_BYTES, f);
   fclose(f);
@@ -831,6 +851,13 @@ static void check_last_run_report(void)
       line = end + 1;
     }
   }
+  return 1;
+}
+
+/* (r19-quiet) lines not written yet (nspire_usbquiet.c's marker says so) */
+int nspire_link_log_unwritten(void)
+{
+  return log_new;
 }
 
 static unsigned audio_held_flushes;   /* R11t: for the host tests */
@@ -844,11 +871,21 @@ void nspire_link_log_flush(void)
   /* R11t: no file write while a sound adapter plays (a write stalls the USB
    * callbacks 100-290 ms, ~48 ms of sound is queued): the lines stay in
    * memory and the next flush point after the adapter is gone writes them
-   * (the exit's comes after the audio's shutdown). */
-  if (log_new && nspire_usbaudio_active())
+   * (the exit's comes after the audio's shutdown). (2026-12-03) Only while
+   * the game's sound plays through it: in the menus, paused or muted, the
+   * stall is not heard, and a run that reset with the adapter in had left
+   * nothing from the adapter's arrival on (nspire_usbaudio_audible). */
+  if (log_new && nspire_usbaudio_audible())
   {
     log_flush_wanted = 1;
     audio_held_flushes++;
+    return;
+  }
+  /* (r19-quiet) nor while the OS's USB stack sets a device up (nspire_usbquiet.h): kept, as for the sound */
+  if (log_new && !nspire_usb_quiet_for_writes())
+  {
+    log_flush_wanted = 1;
+    nspire_usb_quiet_held(QW_LINKLOG);
     return;
   }
   log_flush_wanted = 0;
@@ -1636,6 +1673,27 @@ int nspire_link_shutdown_within(unsigned ms)
   return r;
 }
 
+int nspire_usbpad_port_used(void) __attribute__((weak));
+const char *nspire_exit_trail_last_run(void) __attribute__((weak));
+
+/* (r19-usb-quit) Whether the exit's lines go into the log too. A quiet
+ * run's exit (nothing on the USB port all run, never linked, the last
+ * run's exit ended) only with a line of the run's own waiting (a state's
+ * failure, the watchdog's) or when the last run's marker says it did not
+ * end or its after-the-hand-back file is missing (read here, as a first
+ * write reads them: the marker below replaces the one that says so). Else
+ * its write (the first: the older logs' rotation and the last run's look,
+ * ~0.26 s of a CX's quit with the marker) says nothing the marker doesn't. */
+static int exit_log_wanted(void)
+{
+  if (!nspire_usbpad_port_used || nspire_usbpad_port_used() || state == LINK_LINKED ||
+      (nspire_exit_trail_last_run && nspire_exit_trail_last_run()[0]))
+    return log_written || log_new;
+  if (log_new)
+    return 1;
+  return !log_written && check_last_run_report();
+}
+
 void nspire_link_exit_close(const char *lines)
 {
   u32 t0 = nspire_ticks();
@@ -1644,8 +1702,9 @@ void nspire_link_exit_close(const char *lines)
   const char *line;
 
   /* The log gets the lines only if this run has one (a first write would
-   * rotate the older logs: renames and copies, for an exit's lines). */
-  if (log_written || log_new)
+   * rotate the older logs: renames and copies, for an exit's lines).
+   * (r19-usb-quit) Nor in a quiet run (exit_log_wanted). */
+  if (exit_log_wanted())
   {
     if (state == LINK_LINKED)
       log_link_end("gpSP closed while linked");

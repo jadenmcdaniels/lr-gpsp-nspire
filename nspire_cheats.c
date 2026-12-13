@@ -384,9 +384,12 @@ static int find_in(const char *dir, const char *base, char *out, size_t size)
   f.base = base;
   if (nspire_drive_path(dir))
   {
-    if (!nspire_drive_ready_now())
+    /* (2026-12-12: read on a write-protected drive too. nspire_drive_ready_now() is the write side's: it said no
+     * for a protected drive, and its cheats were never found. It is still asked: its poll notes a protected
+     * drive for the write-back, and the folder's read below needs only the drive in) */
+    nspire_drive_ready_now();
+    if (nspire_drive_dir(dir, drive_each, &f) < 0)
       return 0;
-    nspire_drive_dir(dir, drive_each, &f);
   }
   else
   {

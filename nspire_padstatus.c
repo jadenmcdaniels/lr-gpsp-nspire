@@ -30,6 +30,8 @@ int nspire_usbms_active(void) __attribute__((weak, noipa));
 int nspire_usbms_active(void) { return 0; }
 int nspire_usbaudio_active(void) __attribute__((weak, noipa));
 int nspire_usbaudio_active(void) { return 0; }
+int nspire_usbaudio_audible(void) __attribute__((weak, noipa));
+int nspire_usbaudio_audible(void) { return nspire_usbaudio_active(); }
 int nspire_usbaudio_owns_usb(void) __attribute__((weak, noipa));
 int nspire_usbaudio_owns_usb(void) { return 0; }
 int nspire_bt_usb_active(void) __attribute__((weak, noipa));
@@ -97,8 +99,13 @@ enum pad_verdict nspire_padstatus_verdict(const struct pad_status *s)
   if (s->role == PS_ROLE_DEVICE)
     return PV_DEVICE_END;
   /* The adapter's end. */
+  if (d->hub_supply_off && !s->power)
+    return PV_DOCK_POWER_OFF;
   if (d->pads > 0)
     return d->silent ? PV_SILENT : PV_WORKING;
+  /* (r19-usb) a receiver waiting for its controller, on the port or a hub */
+  if (d->receiver)
+    return PV_RECEIVER_IDLE;
   /* The OS's USB has stopped: whatever is plugged in now gets no further
    * (and what the lines below would say of it is not its fault). */
   if (d->os_stuck)
@@ -154,7 +161,7 @@ static const char *const names[PV_COUNT] = {
   "nothing", "unreadable", "device_end", "linked", "calculator", "working", "no_driver", "no_power",
   "empty_adapter", "host_stopped", "not_enabled", "not_offered", "starting", "not_a_pad", "refused",
   "needs_power", "unsupported", "failed", "other", "not_attached", "suspended", "hub", "os_stuck", "silent",
-  "power_held"
+  "receiver_idle", "power_held", "dock_power_off"
 };
 
 /* Each at most three lines of the page (~50 characters a line). */
@@ -207,16 +214,21 @@ static const char *const causes[PV_COUNT] = {
   "The driver took the controller, but the OS never started it (no attach in 12 s): unplug it and plug it in "
   "again.",
   /* suspended */
-  "The OS left the port suspended and can't talk to this device. Unplug and replug the OTG adapter.",
+  "The port stays suspended (a device was in before gpSP started): gpSP resumes it. If it stays: the OTG "
+  "adapter out and back in.",
   /* hub */
   "A USB hub is in, with no controller on it. Plug a controller into the hub; sound and a drive can stay in.",
   /* os_stuck */
   "The calculator's USB has stopped. Take the OTG adapter out and put it back in. If that fails, quit gpSP.",
   /* silent */
   "Attached, but the controller has sent nothing yet: press a button, or unplug it and plug it in again.",
+  /* receiver_idle (the glue's words replace these: nspire_usbpad_receiver_words) */
+  "A receiver is in with no controller linked: switch its controller on; it then appears by itself.",
   /* power_held */
   "The port's power stays down: what is plugged in draws too much (a charging controller). Use a powered hub, "
-  "or Bluetooth."
+  "or Bluetooth.",
+  /* dock_power_off */
+  "The calculator switched off power to the dock. Replug the OTG adapter with one controller or a powered hub."
 };
 
 /* R11w part 2 (2026-11-15): the page's top, for a beginner: what is plugged
@@ -243,11 +255,13 @@ static const char *const plain[PV_COUNT] = {
   /* failed */        "The controller stopped. Unplug it and plug it in again.",
   /* other */         "A USB drive has the port. Unplug it to use a controller.",
   /* not_attached */  "The controller didn't start. Unplug it and plug it in again.",
-  /* suspended */     "USB is stuck. Take the OTG adapter out and put it back in.",
+  /* suspended */     "USB is stuck: take the OTG adapter out and back in (plug a controller in after gpSP starts).",
   /* hub */           "USB hub in. Plug a controller into the hub to use one.",
   /* os_stuck */      "USB has stopped. Take the OTG adapter out and put it back in.",
   /* silent */        "Connected, but nothing has come from it. Press a button, or unplug and replug it.",
-  /* power_held */    "Not enough power for what is plugged in. Use a hub with its own power, or Bluetooth."
+  /* receiver_idle */ "A receiver is in: switch its controller on. It then appears by itself.",
+  /* power_held */    "Not enough power for what is plugged in. Use a hub with its own power, or Bluetooth.",
+  /* dock_power_off */ "Dock power off. Replug the OTG adapter with one pad or a powered hub."
 };
 
 /* Hub: what else is on it, said with it (a hub carries a controller, the
@@ -293,12 +307,23 @@ static const char *other_cause(void)
   return causes[PV_OTHER];
 }
 
+/* (r19-usb) the receiver's own words (nspire_usbpad_glue.c, from the
+ * driver's table); weak: none, the general ones */
+const char *nspire_usbpad_receiver_words(int plain) __attribute__((weak));
+
 const char *nspire_padstatus_plain(enum pad_verdict v)
 {
+  if (v == PV_RECEIVER_IDLE && nspire_usbpad_receiver_words && nspire_usbpad_receiver_words(1))
+    return nspire_usbpad_receiver_words(1);
   if (v == PV_HUB)
     return hub_plain();
   if (v == PV_OTHER)
     return other_plain();
+  /* (2026-12-02) a controller behind a hub that did not start: TI's open of its pipe times out there (the 8BitDo
+   * every time on the CX II), while each controller works straight on the adapter: plugging it into the hub again
+   * does not help */
+  if (v == PV_UNSUPPORTED && nspire_usbhub_present())
+    return "The controller didn't start through the hub. Plug it straight into the OTG adapter.";
   return (unsigned)v < PV_COUNT ? plain[v] : "";
 }
 
@@ -309,6 +334,8 @@ const char *nspire_padstatus_name(enum pad_verdict v)
 
 const char *nspire_padstatus_cause(enum pad_verdict v)
 {
+  if (v == PV_RECEIVER_IDLE && nspire_usbpad_receiver_words && nspire_usbpad_receiver_words(0))
+    return nspire_usbpad_receiver_words(0);
   if (v == PV_OTHER)
     return other_cause();
   return (unsigned)v < PV_COUNT ? causes[v] : "";
@@ -322,6 +349,7 @@ int nspire_padstatus_failing(enum pad_verdict v)
   case PV_NO_DRIVER:
   case PV_NO_POWER:
   case PV_POWER_HELD:
+  case PV_DOCK_POWER_OFF:
   case PV_EMPTY_ADAPTER:
   case PV_HOST_STOPPED:
   case PV_NOT_ENABLED:
@@ -350,6 +378,7 @@ static const char *refusal(int score)
   case -4: return "no attach arguments";
   case -5: return "a bad device handle";
   case -6: return "no vendor/product id";
+  case -7: return "left alone: a receiver waiting for its controller";
   }
   return "refused";
 }
@@ -563,8 +592,9 @@ void nspire_padstatus_note(const struct pad_status *s, enum pad_verdict v)
    * gave up (4) it follows their last word (R1: it was held off for good
    * there, so the page was never pointed to; the glue shows it only once
    * the line is free). */
-  arb_speaks = s->owner == ARB_WAIT && ((s->stage >= ARB_STAGE_CYCLE && s->stage < ARB_STAGE_GAVE_UP) ||
-                                        (s->stage == ARB_STAGE_WAIT_OFFER && s->stage_ms < PADSTATUS_TOAST_STAGE0_MS));
+  arb_speaks = v != PV_DOCK_POWER_OFF && s->owner == ARB_WAIT &&
+               ((s->stage >= ARB_STAGE_CYCLE && s->stage < ARB_STAGE_GAVE_UP) ||
+                (s->stage == ARB_STAGE_WAIT_OFFER && s->stage_ms < PADSTATUS_TOAST_STAGE0_MS));
 }
 
 static u32 ms_since_t(u32 at)
@@ -598,7 +628,7 @@ const char *nspire_padstatus_toast_due(void)
   if (empty_only ? ms < PADSTATUS_TOAST_EMPTY_MS : ms_since_t(verdict_at) < PADSTATUS_STABLE_MS)
     return NULL;
   told = 1;
-  return PADSTATUS_TOAST_TEXT;
+  return last == PV_DOCK_POWER_OFF ? PADSTATUS_DOCK_OFF_TOAST : PADSTATUS_TOAST_TEXT;
 }
 
 enum pad_verdict nspire_padstatus_last(void)

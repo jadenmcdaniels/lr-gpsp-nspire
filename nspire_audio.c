@@ -179,7 +179,9 @@ static int log_pending;
 
 static uint32_t setting_word(void)
 {
-  return (nspire_audio_enabled & 1) | (nspire_audio_volume % (NSPIRE_VOLUME_MAX + 1)) << 16 |
+  /* The driver applies gain when filling a USB packet. Only crossing mute
+   * changes the producer; an ordinary volume step keeps its queued PCM. */
+  return (nspire_audio_enabled & 1) | (nspire_audio_volume != 0) << 1 |
     (nspire_audio_mono & 1) << 8 | (nspire_audio_buffer % 3) << 12;
 }
 
@@ -196,6 +198,7 @@ int nspire_usbaudio_busy(void) { return 0; }
 static int bt_rendering;
 static uint32_t bt_generation;
 int nspire_usbaudio_playing(void) { return (initialized && rendering) || bt_rendering; }
+int nspire_usbaudio_audible(void) { return initialized && ua_attached() && rendering; }
 
 /* Discovery needs OS time before an audio callback can own anything,
  * including builds with both other USB drivers disabled. Asking for OS
@@ -2291,9 +2294,10 @@ int nspire_audio_stop_quiet(void) { return 0; }
 void nspire_audio_poll(void) { }
 /* (no mixing in this build: Bluetooth headphones get the modes, never sound;
  * gpsp-host's tests read the modes) */
-void nspire_audio_frame_begin(int mode) { if (nspire_bt_live) (void)nspire_bt_glue_audio_frame(mode, 0); }
+static int frames_sound;   /* (2026-12-03) the game's frames run with sound (nspire_usbaudio_audible's stand-in) */
+void nspire_audio_frame_begin(int mode) { frames_sound = mode != 0; if (nspire_bt_live) (void)nspire_bt_glue_audio_frame(mode, 0); }
 void nspire_audio_frame_end(void) { }
-void nspire_audio_pause(void) { if (nspire_bt_live) (void)nspire_bt_glue_audio_frame(0, 0); }
+void nspire_audio_pause(void) { frames_sound = 0; if (nspire_bt_live) (void)nspire_bt_glue_audio_frame(0, 0); }
 int nspire_audio_os_time(uint32_t due, uint32_t began, int paced) { (void)due; (void)began; (void)paced; return 0; }
 #ifdef NSPIRE_HOST
 /* (the PC tests' stand-in for a sound adapter on a hub: host_usbpad.c "pad in sound") */
@@ -2305,6 +2309,7 @@ int nspire_usbaudio_active(void) { return 0; }
 int nspire_usbaudio_owns_usb(void) { return 0; }
 int nspire_usbaudio_busy(void) { return 0; }
 int nspire_usbaudio_playing(void) { return 0; }
+int nspire_usbaudio_audible(void) { return nspire_usbaudio_active() && frames_sound; }
 int nspire_usbaudio_streaming(void) { return nspire_usbaudio_active(); }
 #ifdef NSPIRE_HOST
 /* (2026-11-18: the stand-in's sound stalls on a hub whose power fell: host_usbpad.c "pad hub blip") */

@@ -148,6 +148,42 @@ quit
 TESTS.append(test_pad_alone)
 
 
+def test_dongle_loss_held():
+    """The port goes away during the frame read, before the full BT poll.
+    The wired key survives, the BT key releases, and both work after reconnect."""
+    r = H.Run("bt_loss_held").run(P.START_GAME + """pad port 1
+wait 1
+pad in xinput
+wait 4
+bt dongle in
+wait 2
+bt pad in dualsense DualSense Wireless Controller
+wait 3
+bt keys 0 1
+hold Pad_A
+wait 0.5
+bt dongle lossprobe
+wait 2
+peek after_loss 4000130:2
+bt dongle in
+wait 2
+bt pad in dualsense DualSense Wireless Controller
+wait 3
+peek after_return 4000130:2
+release Pad_A
+wait 1
+quit
+""")
+    lines = [s for _, s in bt_log(r) if s.startswith("lossprobe:")]
+    H.check(lines == ["lossprobe: bt 1 -> 0, wired 20 -> 20"],
+            "port loss during key read: release BT and retain wired: %s" % lines)
+    H.check(P.p1(r, "after_loss") == "A", "after loss: wired A remains: %s" % P.p1(r, "after_loss"))
+    H.check(P.p1(r, "after_return") == "A Up", "after reconnect both work: %s" % P.p1(r, "after_return"))
+
+
+TESTS.append(test_dongle_loss_held)
+
+
 def bt_cfg(output=0, codec=0):
     """A settings file with the Bluetooth word set (word 22: mark, Bluetooth on, Output in bits 4-5, BT quality in 8-9).
     r19's fourth pass took Sound output and BT quality out of the menus: the file is how they are set."""
@@ -207,6 +243,29 @@ quit
 
 
 TESTS.append(test_sound_routing)
+
+
+def test_sound_buffer():
+    """Headphones use the saved buffer, including a game's override loaded after Bluetooth starts."""
+    for setting, delay in enumerate((70, 100, 130)):
+        files = bt_cfg()
+        files["gpsp.cfg.tns"][3] = 0xA5340001 | (setting << 12)  # enabled, volume 20
+        run = H.Run("bt_sound_buffer_%d" % setting, files=files)
+        if setting == 1:
+            os.makedirs(os.path.dirname(run.save("x")), exist_ok=True)
+            with open(run.save("Pattern.gba.settings.tns"), "w") as f:
+                f.write("version=5\nown_settings=1\naudio_buffer=0\n")
+        run.run("bt dongle in\nwait 2\nbt headphones in Example Headphones\nwait 1\n" + P.START_GAME + QUIT)
+        changes = [s for _, s in bt_log(run) if s.startswith("audio buffer ")]
+        expected = ["audio buffer %d ms" % delay]
+        if setting == 1:
+            expected += ["audio buffer 70 ms", "audio buffer 100 ms"]
+        H.check(changes == expected, "headphone buffer changes: %s, expected %s" % (changes, expected))
+        words = H.read_words(run.save("gpsp.cfg.tns"))
+        H.check((words[3] >> 12) & 3 == setting, "global sound buffer kept after the game")
+
+
+TESTS.append(test_sound_buffer)
 
 
 def test_codec_default():
@@ -281,7 +340,7 @@ wait 4
 """ + QUIT)
     H.check(r.notes["page"]["ui"] == "bluetooth:0", "the page opens on its first line: %s" % r.notes["page"]["ui"])
     log = [s for _, s in bt_log(r)]
-    H.check("search 10 s" in log, "opening the page started a search: %s" % log)
+    H.check("search 5 s" in log, "opening the page started a search: %s" % log)
     H.check("connect WH-1000XM4" in log, "enter on the headphones (after the controller, before the phone): %s" % log)
     H.check(any(s.startswith("headphones in WH-1000XM4") for s in log), "they connected: %s" % log)
     H.check("connect Pixel 8" in log, "the phone is listed last; enter on it tries: %s" % log)
@@ -302,6 +361,9 @@ wait 2
 press down
 wait 0.3
 shot le
+bt near pad-le -30 8BitDo Ultimate 2 Wireless
+wait 0.5
+shot reordered
 press enter
 wait 0.4
 shot pairing
@@ -315,6 +377,8 @@ wait 2
     log = [x for _, x in bt_log(r)]
     said_ = picked_said(r)
     H.check(r.notes["le"]["ui"] == "bluetooth:3", "the LE controller listed under FOUND: %s" % r.notes["le"]["ui"])
+    H.check(r.notes["reordered"]["ui"] == "bluetooth:4",
+            "selection follows the Xbox when a stronger controller appears ahead of it")
     H.check("Xbox Wireless Controller=Controller, keys enter Pair" in said_, "listed as a controller: %s" % said_)
     H.check("Xbox Wireless Controller=Pairing, keys enter Stop" in said_, "pairing: PAIRING, ENTER STOP: %s" % said_)
     H.check(any(x.startswith("le paired Xbox Wireless Controller (bonded), kind 3") for x in log),
@@ -765,8 +829,63 @@ def test_live_log():
             "the frozen run's live log kept as gpsp_bt_froze.txt.tns")
     H.check(not os.path.exists(r2.save("gpsp_bt_live.txt.tns")), "and this run's own removed at its exit")
 
+    blocked = H.Run("bt_live_archive_blocked")
+    os.makedirs(blocked.save("gpsp_bt_froze.txt.tns"))
+    with open(blocked.save("gpsp_bt_live.txt.tns"), "w") as f:
+        f.write(frozen)
+    blocked.run(P.START_GAME + "bt dongle in\nwait 5\n" + QUIT)
+    with open(blocked.save("gpsp_bt_live.txt.tns")) as f:
+        H.check(f.read() == frozen, "an archive failure preserves the previous run through exit")
+
+    interrupted = H.Run("bt_live_pair")
+    proc = interrupted.start(P.START_GAME + "bt dongle in\nbt near pad -50 Pad One\nwait 4\n" +
+                             to_bluetooth() + "wait 1\npress down\npress enter\nwait 4\ncrash\n")
+    proc.communicate(timeout=H.HANG)
+    with open(interrupted.save("gpsp_bt_live.txt.tns")) as f:
+        H.check("attempt Pad One: asked" in f.read(), "a quiet checkpoint preserves the pairing attempt after a reset")
+
 
 TESTS.append(test_live_log)
+
+
+def test_live_log_keeps_everything():
+    """(2026-12-04, later) The live log is appended, not rewritten: a run that stops has every Bluetooth line since its
+    start, not the latest 64. A run of Dec 4 froze after the page's searches had pushed the DualSense's failed
+    connect out of a rewritten live log, and its cause was lost."""
+    r = H.Run("bt_live_all")
+    proc = r.start(P.START_GAME + "bt dongle in\nwait 2\n" + "bt pad in\nwait 1\nbt pad out\nwait 1\n" * 45 + "crash\n")
+    proc.communicate(timeout=H.HANG)
+    path = r.save("gpsp_bt_live.txt.tns")
+    live = open(path, errors="replace").read() if os.path.exists(path) else ""
+    gone = live.count(": disconnected")
+    H.check(gone == 45, "every one of the 45 pads' lines is in it (90 lines, more than a rewrite's 64): %d" % gone)
+    H.check(live.startswith("gpSP Bluetooth log, live at") and live.count("gpSP Bluetooth log, live at") == 1,
+            "one header, the first write's: %s" % live[:80])
+    H.check(live.count("-- live write ") >= 40, "the later writes appended: %d" % live.count("-- live write "))
+    H.check("no longer held" not in live, "no line lost between writes")
+    H.check(len(live) < 64 * 1024, "small: %d bytes" % len(live))
+
+
+TESTS.append(test_live_log_keeps_everything)
+
+
+def test_live_log_has_the_pad_log():
+    """(2026-12-04, later) What the USB side did is in the live log too: the pad log's entries since the last write,
+    each a "pad:" line. A stop on Dec 4 left a pad log 226 s old; the wired controllers plugged into the
+    dock after it are in no file."""
+    r = H.Run("bt_live_pad")
+    proc = r.start(P.START_GAME + "bt dongle in\nwait 4\npad in xinput\nwait 3\npad out\nwait 14\n"
+                   "bt pad in\nwait 3\ncrash\n")
+    proc.communicate(timeout=H.HANG)
+    path = r.save("gpsp_bt_live.txt.tns")
+    live = open(path, errors="replace").read().splitlines() if os.path.exists(path) else []
+    pad = [x for x in live if x.startswith("pad: ")]
+    H.check(any("driver: attach (connected)" in x for x in pad), "the wired controller's attach is in it: %s" % pad[:6])
+    H.check(any("driver: detach (disconnected)" in x for x in pad), "and its detach: %d pad lines" % len(pad))
+    H.check(len(pad) == len(set(pad)), "each entry once: %d lines, %d different" % (len(pad), len(set(pad))))
+
+
+TESTS.append(test_live_log_has_the_pad_log)
 
 
 def test_reoffered():
@@ -854,7 +973,10 @@ def test_live_log_holds():
     r = H.Run("bt_live_hold_usb").run(usb + QUIT)
     H.check(live_writes(r) == 0, "a USB controller in play: no live write for the dongle and a pad: %d" % live_writes(r))
     r = H.Run("bt_live_hold_usb_hung").run(usb + "bt hung\nwait 2\n" + QUIT)
-    H.check(live_writes(r) >= 1, "... but the watchdog's moment is written: %d" % live_writes(r))
+    H.check(live_writes(r) == 0, "... nor while the watchdog restarts the dongle (r19-quiet: the USB tree busy): %d" %
+            live_writes(r))
+    r = H.Run("bt_live_hold_usb_hung_back").run(usb + "bt hung\nwait 2\nbt hung back\nwait 3\n" + QUIT)
+    H.check(live_writes(r) >= 1, "... but the watchdog's moment is written once the dongle is back: %d" % live_writes(r))
     base = P.START_GAME + "bt dongle in\nwait 2\n"
     pads = "bt pad in\nwait 2\nbt pad out 1\nwait 2\nbt pad in\nwait 2\nbt pad out 1\nwait 2\n"
     hp = H.Run("bt_live_hold_hp").run(base + "bt headphones in WH-1000XM4\nwait 2\n" + pads + QUIT)
@@ -1065,8 +1187,11 @@ TESTS.append(test_page_like_a_phone)
 
 
 def test_page_searches_on():
-    """r19-bt (a pad put in pairing mode after the page's one search had ended was never heard): the page searches on while it is open, as a phone does, keeping its lines; not after the player
-    stopped the search on its tile."""
+    """r19-bt (a pad put in pairing mode after the page's one search had ended was never heard): the page searches on while
+    it is open, as a phone does, keeping its lines. (2026-12-04, later)
+    Enter on Search always searches (one running: it starts over), never stops it; and the page does
+    not search by itself while a controller is connected by Bluetooth ("8bitdo got way too much latency": the 8BitDo on
+    the page beside a search every 10 s)."""
     r = H.Run("bt_page_on").run(P.START_GAME + """bt dongle in
 bt near pad -50 Pro Controller
 wait 1
@@ -1074,22 +1199,143 @@ wait 1
 press right
 wait 0.3
 press enter
+wait 0.5
+press enter
 wait 14
+bt pad in switchpro Pro Controller
+wait 25
 press esc
 press esc
 press esc
 wait 1
 """ + QUIT)
-    log = [x for _, x in bt_log(r)]
-    starts = [i for i, x in enumerate(log) if x == "search 10 s"]
-    stopped = [i for i, x in enumerate(log) if x == "search stopped"]
-    H.check(len(starts) >= 2, "a second search by itself after the first: %s" % log)
-    H.check(stopped and not [i for i in starts if i > stopped[-1]], "none after the player stopped it: %s" % log)
+    timed = bt_log(r)
+    log = [x for _, x in timed]
+    starts = [t for t, x in timed if x == "search 5 s"]
+    pad_in = [t for t, x in timed if x.startswith("pad in slot")]
+    H.check(len(starts) >= 4, "the page's own searches and the player's two: %s" % log)
+    H.check("search stopped" not in log[:log.index(next(x for x in log if x.startswith("pad in slot")))]
+            if pad_in else False, "enter on Search never stopped it: %s" % log)
+    H.check(pad_in and not [t for t in starts if t > pad_in[0] + 0.5],
+            "no search of the page's own while the pad is connected: %s after %s" % (starts, pad_in))
     lists = lists_said(r)
     H.check(all("Pro Controller" in l for l in lists[1:]), "its lines kept between searches: %s" % lists)
 
+    for kind, attach in (("pad", "bt pad in switchpro Pro Controller"),
+                         ("headphones", "bt headphones in WH-1000XM4")):
+        r = H.Run("bt_open_connected_" + kind).run(
+            P.START_GAME + "bt dongle in\nwait 2\n" + attach + "\nwait 1\n" + to_bluetooth() +
+            "wait 14\npress right\nwait 0.3\nnote manual\npress enter\nwait 2\n" +
+            "press esc\npress esc\npress esc\nwait 1\n" + QUIT)
+        searches = [t for t, x in bt_log(r) if x == "search 5 s"]
+        manual = float(r.notes["manual"]["time"])
+        H.check(len(searches) == 1 and manual <= searches[0] < manual + 1,
+                "%s already connected: only Enter started discovery (%s, Enter at %.3f)" %
+                (kind, searches, manual))
+
 
 TESTS.append(test_page_searches_on)
+
+
+def test_reopen_while_pairing():
+    """Returning to Settings while an LE pad is pairing leaves the radio available for that attempt."""
+    r = H.Run("bt_reopen_while_pairing").run(
+        P.START_GAME + "bt dongle in\nbt connect hold\nbt near pad-le -45 Xbox Wireless Controller\nwait 2\n" +
+        to_bluetooth() + """wait 1
+press down
+wait 0.3
+press enter
+wait 1
+press esc
+wait 0.5
+note reopening
+press enter
+wait 2
+bt connect release
+wait 2
+press esc
+press esc
+press esc
+wait 1
+""" + QUIT)
+    at = float(r.notes["reopening"]["time"])
+    log = bt_log(r)
+    H.check(any(t < at and "Xbox Wireless Controller=Pairing" in s for t, s in log),
+            "the Xbox attempt was in progress when the player left")
+    H.check(not any(t >= at and s == "search 5 s" for t, s in log),
+            "reopening the page while pairing leaves discovery idle")
+    H.check(any(t > at and s.startswith("pad in slot") for t, s in log),
+            "the pending pad connected after reopening")
+
+
+TESTS.append(test_reopen_while_pairing)
+
+
+def test_page_rest_and_listen():
+    """(2026-12-04: a paired pad didn't reconnect after a quit and a restart, and had to be forgotten and paired
+    again) The page's searches rest 5 s between them (a second's rest left the radio inquiring 5 s in
+    6, and a paired pad calling in was kept out); and while a paired pad's connect waits for the pad's own call (the
+    library listens first, NSPIRE_BT_LISTEN_MS), its line says what to press."""
+    r = H.Run("bt_page_rest").run(P.START_GAME + """bt dongle in
+bt connect hold
+bt near pad -50 Pro Controller
+wait 2
+""" + to_bluetooth() + """wait 24
+press down
+wait 0.3
+bt listen on
+press enter
+wait 1
+bt listen off
+wait 1
+bt connect release
+wait 1.5
+press esc
+press esc
+press esc
+wait 1
+""" + QUIT)
+    times = [t for t, x in bt_log(r) if x == "search 5 s"]
+    gaps = [round(b - a, 2) for a, b in zip(times, times[1:])]
+    H.check(len(times) >= 2 and all(g >= 9.9 for g in gaps), "the searches 10 s apart (5 s each, 5 s rest): %s" % times)
+    said = picked_said(r)
+    # (2026-12-12) each controller's own button by its name ("more inclusive to all controllers"): a Pro
+    # Controller's is Home
+    H.check(any("Press its Home button now." in x for x in said), "listening: what to press: %s" % said)
+    H.check(not any("Press its Home" in x for x in said[-2:]), "not once it stopped listening: %s" % said[-2:])
+
+
+TESTS.append(test_page_rest_and_listen)
+
+
+def test_paired_no_answer_words():
+    """(2026-12-04) A paired Classic pad that neither called nor answered the page: the words say to press its center button (its Home)
+    button ("in pairing mode?" sent players to forget it and pair it again); a found one's keep asking for pairing
+    mode."""
+    r = H.Run("bt_paired_no_answer").run(P.START_GAME + """bt dongle in
+wait 1
+bt pad in pro Pro Controller
+wait 1
+bt pad out
+wait 1
+bt near pad -50 Pad One
+wait 1
+""" + to_bluetooth() + """wait 1
+bt event noanswer Pro Controller
+wait 0.5
+bt event noanswer Pad One
+wait 0.5
+press esc
+press esc
+press esc
+wait 1
+""" + QUIT)
+    said_ = [x for _, x in page_said(r)]
+    for words in ("Pro Controller asleep? Press its Home button", "Pad One didn't answer: in pairing mode?"):
+        H.check(any(words in x for x in said_) or said(r, words), "said in words: %s: %s" % (words, said_))
+
+
+TESTS.append(test_paired_no_answer_words)
 
 
 def test_switch_waits():
@@ -1122,8 +1368,11 @@ crash
     H.check(any(x.startswith("Bluetooth=On") for x in tiles), "then ON: %s" % tiles)
     path = r.save("gpsp_bt_live.txt.tns")
     text = open(path, errors="replace").read() if os.path.exists(path) else ""
-    H.check("bt start: step 4: the firmware upload" in text and text.rstrip().endswith("one a poll)"),
-            "the run that did not end: its live log ends in the bring-up's step: %s" % text[-300:])
+    mark = r.save("gpsp_usb_busy.txt.tns")
+    mark = open(mark, errors="replace").read() if os.path.exists(mark) else ""
+    # No storage write is made just to mark the busy transition.
+    H.check("BTstack power on" not in text and "the firmware upload" not in text and not mark,
+            "the run stopped during bring-up: no live log or busy marker written: %s / %s" % (text[-200:], mark))
 
 
 TESTS.append(test_switch_waits)
@@ -1149,6 +1398,355 @@ wait 1
 
 
 TESTS.append(test_restart_ends_connect)
+
+
+def test_quit_without_dongle():
+    """With no dongle ever attached, the quit's Bluetooth step writes no file (its markers, a dozen file writes,
+    cost 441 ms on a CX)."""
+    r = H.Run("bt_quit_nodongle").run(P.START_GAME + "wait 2\n" + QUIT)
+    log = [x for _, x in bt_log(r)]
+    done = [x for x in log if "glue: bt stop done" in x]
+    H.check(done and "; 0 step lines written" in done[-1], "no step line written: %s" % done)
+
+
+TESTS.append(test_quit_without_dongle)
+
+
+def test_hub_power_drops():
+    """A hub that leaves the port by itself twice within a minute (its power; the adapter stays in): said once
+    in plain words (a toast, the
+    Bluetooth page's line), the dongle held (no bring-up in a loop) until the hub has stayed 10 s or the player
+    switches Bluetooth off and on."""
+    r = H.Run("bt_hub_drops").run(P.START_GAME + """pad hub in
+wait 2
+bt dongle in
+wait 2
+pad hub unplug
+wait 1
+pad hub in
+wait 2
+pad hub unplug
+wait 1
+pad hub in
+wait 1
+""" + to_bluetooth() + """wait 1
+press esc
+press esc
+press esc
+wait 12
+""" + QUIT)
+    log = [x for _, x in bt_log(r)]
+    H.check(any("the hub left twice in" in x for x in log), "the second drop noticed: %s" % log[-20:])
+    H.check(any("power off" in x for x in log), "the dongle held (its radio off): %s" % log[-20:])
+    H.check(said(r, "The hub lost power: use a powered hub or the dongle alone"), "the toast: %s" % osd(r))
+    pages = picked_said(r)
+    H.check(any("Hub lost power: use a powered hub." in x for x in pages),
+            "the page's line: %s" % pages)
+    H.check(any("no longer held" in x for x in log), "released after the hub stayed 10 s: %s" % log[-10:])
+
+
+TESTS.append(test_hub_power_drops)
+
+def test_dock_supply_off_on_page():
+    """A single confirmed root power cutoff gets the physical recovery on
+    the Bluetooth page, even if no dongle was ever offered."""
+    r = H.Run("bt_dock_supply_off_on_page").run(P.START_GAME + """pad port 1
+pad hub in
+wait 2
+pad in sound
+wait 2
+""" + to_bluetooth() + """pad reg b0000080 20
+wait 3
+press right
+press enter
+wait 2
+pad hub out
+wait 2
+""" + QUIT)
+    lines = picked_said(r)
+    H.check(any("Dock power off. Replug OTG with the dongle." in line for line in lines),
+            "the Bluetooth page identifies the dock's cutoff: %s" % lines)
+    H.check(lines and "Dock power off" not in lines[-1], "the message clears when the adapter leaves")
+
+
+TESTS.append(test_dock_supply_off_on_page)
+
+
+def test_hub_after_idle():
+    """Bluetooth on with no dongle has nothing to do and its poll stops being called. A hub plugged in AFTER
+    that must still be watched: its two drops within a minute are each seen as they happen and said, as for a
+    hub that was in from the start."""
+    r = H.Run("bt_hub_after_idle").run(P.START_GAME + """wait 3
+pad hub in
+wait 2
+pad hub unplug
+wait 1
+pad hub in
+wait 2
+pad hub unplug
+wait 1
+pad hub in
+wait 2
+""" + QUIT)
+    log = [x for _, x in bt_log(r)]
+    H.check(any("the hub left the port by itself (1 so far)" in x for x in log) and
+            any("the hub left the port by itself (2 so far)" in x for x in log),
+            "each drop of a hub plugged in after Bluetooth went idle seen as it happened: %s" % log[-12:])
+    H.check(any("the hub left twice in" in x for x in log), "the second drop noticed: %s" % log[-12:])
+    H.check(said(r, "The hub lost power: use a powered hub or the dongle alone"), "the toast: %s" % osd(r))
+
+
+TESTS.append(test_hub_after_idle)
+
+
+# ---- r19-usb: more asked of a hub with no power of its own than it can pass on ---------------------------------
+HUBPOW_TOAST = "Hub needs its own power, or fewer devices"
+HUBPOW_PAGE = ("Too much on this hub for the calculator's port: use a hub with its own power, or fewer devices.")
+HUBPOW_BT = "Too much on the hub: Bluetooth only listens."
+HUBPOW_REFUSED = "This controller asks for more power than this port gives: plug it into a hub with its own power."
+HUB_DROPPED = "The hub couldn't start this controller: plug it in again, or use a hub with its own power."
+HUB_LOST = "The hub lost power: use a powered hub or the dongle alone"
+
+
+def hub_power_run(name, power, extra="", tail=""):
+    """A hub (as TI's OS reads it: "bus" no power of its own, "self" its own) with the Bluetooth dongle (100 mA)
+    and the last headphones paired; EXTRA plugged into the hub; the library's automatic reconnect of the
+    headphones begins; the Bluetooth page opened (its band, its own search), enter on the headphones' line (the
+    player's connect); then TAIL; the Controller page."""
+    return H.Run(name).run(P.START_GAME + """pad hub power %s
+pad hub in
+wait 2
+bt paired headphones Buds
+bt dongle in
+wait 2
+%swait 3
+bt reconnect
+wait 1
+shot game
+%s""" % (power, extra, tail) + to_bluetooth() + """wait 1.5
+shot bt_page
+press down
+wait 0.3
+press enter
+wait 2
+press esc
+wait 0.3
+press esc
+wait 0.3
+press esc
+wait 1
+press menu
+wait 0.5
+""" + P.CONTROLLER_PAGE + """wait 1
+shot controller_page
+press esc
+press esc
+press esc
+wait 1
+""" + QUIT)
+
+
+def hub_power_lines(run):
+    """the pad log's "hub power:" lines, its events' list (the milestones repeat them)"""
+    return [x for x in P.pad_file(run).split("\nMilestones")[0].splitlines() if "hub power:" in x]
+
+
+def controller_said(run):
+    return [f.get("said", "") for _, _, f, _ in P.page_lines(run)]
+
+
+def search_after_open(run):
+    """the searches from the Bluetooth page's opening on (host_bt.c's "search 5 s")"""
+    log = bt_log(run)
+    opened = [t for t, x in page_said(run) if x.startswith("picked ")]
+    return [x for t, x in log if x.startswith("search ") and opened and t >= opened[0] - 0.05]
+
+
+def test_hub_power_over():
+    """r19-usb (a CX II reset 2 s after a 500 mA pad joined the Bluetooth dongle on a hub with no power of its own):
+    a hub the OS reads as having no power of its own, the dongle and a controller that declares 500 mA on it (the
+    OS refuses its configuration: a port there gives 100 mA): more asked than the hub can pass on. Said once in a
+    toast, the Controller page's sentence; the pad log has the sum and each device's figure once. (2026-12-02) A
+    warning only: Bluetooth as ever (its log says it once), the automatic reconnect goes on, the page searches as it
+    opens, no line of it on the Bluetooth page (until then the radio only listened, and it held a dock)."""
+    r = hub_power_run("bt_hub_power_over", "bus", "pad in xinput\n")
+    toasts = [x for _, x in osd(r) if x == HUBPOW_TOAST]
+    H.check(len(toasts) == 1, "the toast once: %s" % osd(r))
+    H.check(not said(r, "Controller needs more power") and not said(r, "USB problem: Settings > Controller"),
+            "the driver's own power toast, or the USB side's, not said too: %s" % osd(r))
+    lines = hub_power_lines(r)
+    over = [x for x in lines if "MORE ASKED THAN THIS HUB CAN PASS ON" in x]
+    H.check(len(over) == 1 and "700 mA declared, the hub's own 100 mA and 2 device(s)" in over[0] and
+            "a device declares more than a port's 100 mA" in over[0] and "the sum is above 500 mA" in over[0],
+            "the pad log: the sum, once: %s" % lines)
+    devs = [x for x in lines if "port 3:" in x or "port 4:" in x]
+    H.check(len([x for x in devs if "port 3: 045e:028e declares 500 mA" in x and "not set" in x]) == 1 and
+            len([x for x in devs if "port 4: 2357:0604 declares 100 mA" in x and "set by the OS" in x]) == 1,
+            "the pad log: each device's figure, once: %s" % devs)
+    H.check(any("has NO POWER OF ITS OWN as the OS reads it" in x and "each port on its own" in x for x in lines),
+            "the pad log: the hub's own reading and its per-port power switching: %s" % lines)
+    log = [x for _, x in bt_log(r)]
+    H.check(log.count("log glue: more asked of the hub than it can pass on (a warning: Bluetooth as before)") == 1,
+            "Bluetooth's log says it once: %s" % log)
+    H.check(not any("glue: the automatic reconnect to" in x for x in log) and "page list Buds=Connecting/-1" in log,
+            "the automatic reconnect goes on (CONNECTING; the script's enter then stops it): %s" % log)
+    H.check(search_after_open(r), "the page searched as it opened: %s" % log)
+    H.check(not any(HUBPOW_BT in x for x in picked_said(r)), "no line on the Bluetooth page: %s" % picked_said(r))
+    H.check(any(HUBPOW_REFUSED in x for x in controller_said(r)),
+            "the Controller page's sentence (the controller refused for its current): %s" % controller_said(r))
+
+
+TESTS.append(test_hub_power_over)
+
+
+def test_hub_power_self():
+    """The same devices on a hub the OS reads as self-powered (500 mA a port): nothing said, nothing held: the
+    controller works, the automatic reconnect and the page's own search go on; the pad log has the hub's reading."""
+    r = hub_power_run("bt_hub_power_self", "self", "pad in xinput\n")
+    H.check(not said(r, HUBPOW_TOAST), "no toast: %s" % osd(r))
+    H.check(said(r, "Controller connected"), "the controller works: %s" % osd(r))
+    lines = hub_power_lines(r)
+    H.check(any("is self-powered as the OS reads it" in x and "500 mA" in x for x in lines) and
+            not any("MORE ASKED" in x for x in lines), "the pad log: the hub's reading, nothing over: %s" % lines)
+    log = [x for _, x in bt_log(r)]
+    H.check(not any("glue: the automatic reconnect to" in x for x in log) and "page list Buds=Connecting/-1" in log,
+            "the reconnect not stopped (CONNECTING on the page): %s" % log)
+    H.check(search_after_open(r), "the page searched as it opened: %s" % log)
+    H.check(not any(HUBPOW_BT in x for x in picked_said(r)), "no line on the Bluetooth page: %s" % picked_said(r))
+    H.check(not any(HUBPOW_PAGE in x for x in controller_said(r)), "no sentence: %s" % controller_said(r))
+
+
+TESTS.append(test_hub_power_self)
+
+
+def test_hub_power_light():
+    """A hub with no power of its own carrying only devices of 100 mA (the dongle, a sound adapter; the hub's own
+    100 mA: 300 in all): within the rules, nothing said or held; the pad log has the hub's reading."""
+    r = hub_power_run("bt_hub_power_light", "bus", "pad in sound\n")
+    H.check(not said(r, HUBPOW_TOAST), "no toast: %s" % osd(r))
+    lines = hub_power_lines(r)
+    H.check(any("has NO POWER OF ITS OWN" in x for x in lines) and not any("MORE ASKED" in x for x in lines),
+            "the pad log: the hub's reading, nothing over: %s" % lines)
+    log = [x for _, x in bt_log(r)]
+    H.check(not any("glue: the automatic reconnect to" in x for x in log) and "page list Buds=Connecting/-1" in log,
+            "the reconnect not stopped (CONNECTING on the page): %s" % log)
+    H.check(search_after_open(r), "the page searched as it opened: %s" % log)
+    H.check(not any(HUBPOW_PAGE in x for x in controller_said(r)), "no sentence: %s" % controller_said(r))
+
+
+TESTS.append(test_hub_power_light)
+
+
+def test_hub_power_leaves():
+    """Over (the 500 mA controller on the hub with the dongle), then the controller out: within the rules again
+    (the pad log says so); the radio never held (2026-12-02: a warning only): the reconnect never stopped, the
+    page searches as it opens, the Controller page's sentence gone."""
+    r = hub_power_run("bt_hub_power_leaves", "bus", "pad in xinput\n", "pad out\nwait 2\n")
+    lines = hub_power_lines(r)
+    H.check(any("MORE ASKED" in x for x in lines), "it was over: %s" % lines)
+    H.check(any("within what the hub can pass on again (a device left; 200 mA declared now)" in x for x in lines),
+            "cleared when the controller left: %s" % lines)
+    log = [x for _, x in bt_log(r)]
+    H.check(not any("glue: the automatic reconnect to" in x for x in log) and "page list Buds=Connecting/-1" in log,
+            "the reconnect never stopped by the glue: %s" % log)
+    H.check(search_after_open(r), "the page searched as it opened: %s" % log)
+    H.check(not any(HUBPOW_BT in x for x in picked_said(r)), "no line on the Bluetooth page: %s" % picked_said(r))
+    H.check(not any(HUBPOW_PAGE in x for x in controller_said(r)), "no sentence: %s" % controller_said(r))
+
+
+TESTS.append(test_hub_power_leaves)
+
+
+def test_hub_power_left_alone():
+    """A hub that says it is self-powered (the OS lets its ports give 500 mA) and leaves the port by itself once
+    (the adapter stays in): logged, and still self-powered by its word (2026-12-02: its cable pulled out of the
+    adapter looks the same; a dock moved so was counted as having no power, and Bluetooth only listened):
+    a 500 mA controller then plugged in works, nothing said, the radio as before. The adapter taken out and put
+    back: nothing. Twice within a minute (a hub browning out: the r19-bt log's two drops in 12 s; 2026-12-03: 15 s
+    on Dec 2 only, and the dock then reset the calculator, its cable not moved): Bluetooth's "lost power" toast,
+    the dongle held, and not the hub's toast as well; 20 s apart the same; 70 s apart: nothing held."""
+    once = """pad hub unplug
+wait 1
+pad hub in
+wait 3
+pad in xinput
+"""
+    r = hub_power_run("bt_hub_power_left_alone", "self", once)
+    lines = hub_power_lines(r)
+    H.check(any("214b:7260 left the port by itself (1 so far" in x for x in lines), "the drop: %s" % lines)
+    H.check(not any("NO POWER OF ITS OWN" in x for x in lines) and not any("MORE ASKED" in x for x in lines),
+            "still self-powered by its word, nothing over: %s" % lines)
+    H.check(not said(r, HUBPOW_TOAST) and said(r, "Controller connected"), "no toast, the controller works: %s" % osd(r))
+    H.check(not any(HUBPOW_PAGE in x for x in controller_said(r)), "no sentence: %s" % controller_said(r))
+    log = [x for _, x in bt_log(r)]
+    H.check(not any("glue: the automatic reconnect to" in x for x in log) and
+            not any(HUBPOW_BT in x for x in picked_said(r)), "the radio as before: %s" % picked_said(r))
+    r = hub_power_run("bt_hub_power_adapter_out", "self", "pad hub out\nwait 1\npad port 1\npad hub in\nwait 2\n"
+                      "pad hub out\nwait 1\npad port 1\npad hub in\nwait 3\npad in xinput\n")
+    lines = hub_power_lines(r)
+    H.check(not any("left the port by itself" in x for x in lines) and not any("MORE ASKED" in x for x in lines),
+            "the adapter out and in (twice): not a drop, nothing said: %s" % lines)
+    H.check(not said(r, HUBPOW_TOAST) and not said(r, HUB_LOST), "no toast, Bluetooth's neither: %s" % osd(r))
+    twice = """pad hub unplug
+wait 1
+pad hub in
+wait 2
+pad hub unplug
+wait 1
+pad hub in
+wait 3
+pad in xinput
+"""
+    r = hub_power_run("bt_hub_power_left_twice", "self", twice)
+    H.check(said(r, HUB_LOST), "twice within a minute: Bluetooth's toast: %s" % osd(r))
+    H.check(not said(r, HUBPOW_TOAST), "...and not the hub's as well: %s" % osd(r))
+    H.check(any("the dongle held" in x for _, x in bt_log(r)), "the dongle held: %s" % bt_log(r))
+    apart = twice.replace("pad hub in\nwait 2\n", "pad hub in\nwait 20\n", 1)
+    r = hub_power_run("bt_hub_power_left_twice_20", "self", apart)
+    H.check(said(r, HUB_LOST) and any("the dongle held" in x for _, x in bt_log(r)),
+            "twice 20 s apart: the toast, the dongle held: %s" % osd(r))
+    apart = twice.replace("pad hub in\nwait 2\n", "pad hub in\nwait 70\n", 1)
+    r = hub_power_run("bt_hub_power_left_twice_70", "self", apart)
+    H.check(not said(r, HUB_LOST) and not said(r, HUBPOW_TOAST), "twice 70 s apart: no toast: %s" % osd(r))
+    H.check(not any("the dongle held" in x for _, x in bt_log(r)), "...nothing held: %s" % bt_log(r))
+
+
+TESTS.append(test_hub_power_left_alone)
+
+
+def test_hub_dropped_device():
+    """r19-usb (a CX II log: a controller plugged into the hub, its port connected, enabled, a device made of it,
+    then within 4 s none and the port disabled, never offered): a device the OS sets up on a hub port and drops
+    before offering it to any driver is logged with where the OS had got (its address, its device descriptor and
+    so its identity, its configuration being read, the port's status) and the Controller page says so; pulled:
+    the sentence goes."""
+    r = H.Run("bt_hub_dropped_device").run(P.START_GAME + """pad hub power self
+pad hub in
+wait 2
+pad hub dropdev dualsense
+wait 5
+press menu
+wait 0.5
+""" + P.CONTROLLER_PAGE + """wait 1
+pad hub dropdev out
+wait 2
+press esc
+press esc
+press esc
+wait 1
+""" + QUIT)
+    lines = [x for x in hub_power_lines(r) + [y for y in P.pad_file(r).split("\nMilestones")[0].splitlines()
+                                              if "hub: port" in y]]
+    dropped = [x for x in lines if "the OS DROPPED the device it made, without offering it to any driver" in x]
+    H.check(len(dropped) == 1 and "its address 7, its device descriptor whole (054c:0ce6), its configuration being read"
+            in dropped[0] and "connected, enabled" in dropped[0] and "not a refusal for current" in dropped[0],
+            "the pad log: where the OS had got: %s" % lines)
+    said_ = controller_said(r)
+    H.check(any(HUB_DROPPED in x for x in said_), "the Controller page says it: %s" % said_)
+    H.check(not any(HUB_DROPPED in x for x in said_[-1:]), "pulled: the sentence gone: %s" % said_[-3:])
+
+
+TESTS.append(test_hub_dropped_device)
 
 
 def test_stop_pairing():
@@ -1263,6 +1861,7 @@ wait 1.5
 shot controller_in
 bt reconnect
 wait 0.5
+press down
 wait 0.3
 shot headphones_reconnecting
 press enter
@@ -1530,6 +2129,32 @@ wait 1
 TESTS.append(test_le_stop)
 
 
+def test_pad_swap_ab():
+    """Settings > Controller's swap of A and B reaches a Bluetooth pad as a USB one: in the game its
+    right button is B and the bottom one A, in the menu the bottom one goes in and the right one back; L1
+    and the calculator's own keys don't change. (pad_tests.py test_pad_swap_ab: the USB pad.)"""
+    keys = ("Pad_A", "Pad_B", "Pad_L1", "del")
+    r = H.Run("bt_swap").run(P.START_GAME + """bt dongle in
+wait 2
+bt pad in dualsense DualSense Wireless Controller
+wait 3
+""" + P.swap_face_peeks("off_") + P.swap_menu_walk("Pad_A", "Pad_B", "off_menu") + P.swap_toggle("on") +
+                             P.swap_face_peeks("on_") + P.swap_menu_walk("Pad_B", "Pad_A", "on_menu") + "quit\n")
+    got = {k: P.p1(r, "off_" + k) for k in keys}
+    H.check(got == {"Pad_A": "A", "Pad_B": "B", "Pad_L1": "L", "del": "A"}, "Bluetooth pad, swap off: as marked: %s" % got)
+    got = {k: P.p1(r, "on_" + k) for k in keys}
+    H.check(got == {"Pad_A": "B", "Pad_B": "A", "Pad_L1": "L", "del": "A"}, "Bluetooth pad, swapped: A and B swap, nothing else: %s" % got)
+    H.check([r.notes["off_menu_in"]["ui"], r.notes["off_menu_back"]["ui"]] == ["Settings:0", "main:%d" % H.MAIN["settings"]],
+            "Bluetooth pad, swap off: in the menu A goes in, B back: %s %s" % (r.notes["off_menu_in"]["ui"], r.notes["off_menu_back"]["ui"]))
+    H.check([r.notes["on_menu_in"]["ui"], r.notes["on_menu_back"]["ui"], r.notes["on_menu_out"]["ui"]] ==
+            ["Settings:0", "main:%d" % H.MAIN["settings"], ""],
+            "Bluetooth pad, swapped: in the menu the bottom button goes in, the right one back and out: %s"
+            % [r.notes[k]["ui"] for k in ("on_menu_in", "on_menu_back", "on_menu_out")])
+
+
+TESTS.append(test_pad_swap_ab)
+
+
 def main():
     if not os.path.exists(BT_H):
         print("bt tests skipped: no %s (gpsp-host has no Bluetooth)" % os.path.normpath(BT_H))
@@ -1541,6 +2166,53 @@ def main():
         t()
     print("bt tests: %d checks, %d failed" % (H.checks, len(H.failures)))
     return 1 if H.failures else 0
+
+
+# ---- r19-le: a failure in words, a search that waits, the attempts kept ----------------------------------------
+def test_reasons_and_waiting_search():
+    """r19-le ("Can't search now" was said at times): a search that can't start at once waits without a word (2026-12-04:
+    no "Search waits for ..." either), never "Can't search now"; each failed connect says its reason in one plain line (no answer, the pairing
+    refused, the dongle stuck, the set-up unfinished, the link lost); the player's attempts are in gpsp_bt.txt.tns."""
+    r = H.Run("bt_reasons").run(P.START_GAME + """bt dongle in
+bt near pad -50 Pad One
+wait 2
+""" + to_bluetooth() + """wait 1
+bt search waits the connect
+wait 1.5
+bt search waits
+wait 0.5
+bt event noanswer Pad One
+wait 0.5
+bt event pairrefused Pad One
+wait 0.5
+bt event busy Pad One
+wait 0.5
+bt event nosetup Pad One
+wait 0.5
+bt event dropped Pad One
+wait 0.5
+press down
+press enter
+wait 1
+press esc
+press esc
+press esc
+wait 1
+""" + QUIT)
+    said_ = [x for _, x in page_said(r)]
+    # (2026-12-04, later) a search held a moment says nothing
+    H.check(not any("Search waits" in x for x in said_), "no \"Search waits for ...\": %s" % said_)
+    H.check(not any("Can't search" in x for x in said_), "no \"Can't search now\": %s" % said_)
+    for words in ("Pad One didn't answer: in pairing mode?", "Pad One refused the pairing", "Pad One: replug the Bluetooth dongle",
+                  "Pad One didn't finish connecting", "Pad One dropped the link"):
+        H.check(any(words in x for x in said_) or said(r, words), "said in words: %s: %s" % (words, said_))
+    path = r.save("gpsp_bt.txt.tns")
+    log = open(path).read() if os.path.exists(path) else ""
+    H.check("-- the player's attempts" in log and "attempt Pad One: asked" in log,
+            "the attempts kept in gpsp_bt.txt.tns: %s" % log[-400:])
+
+
+TESTS.append(test_reasons_and_waiting_search)
 
 
 if __name__ == "__main__":

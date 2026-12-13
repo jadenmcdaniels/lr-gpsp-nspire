@@ -93,7 +93,8 @@ def main():
     failed = 0
     for name in sys.argv[1:] or ['gui.c']:
         failed += one(a, name)
-    build()   # the tree's own program again
+    if not os.environ.get('GPSP_LAYOUT_ROOT'):
+        build()   # the tree's own program again (a copy is thrown away)
     return 1 if failed else 0
 
 

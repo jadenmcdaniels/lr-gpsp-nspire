@@ -546,6 +546,51 @@ static void case_tick_unprobed(void)
  * anything else: no look for the OS's sleep (its scan of 16 MB of the
  * OS's code: ~0.5 s on a CX), no register touched; let go, a sleep is what
  * it was (here: no OS to sleep into, refused as before the hold). */
+/* (r19-usb-quit) TCC_Sleep at its OS build's known place (the calculators'
+ * logs: 4.5.0.1180 CAS CX at 103b11d0, 6.4.0.74 CX II at 1042926c), checked
+ * as the scan checks a place (the three first words, the body's hash), so
+ * the run's first OS sleep doesn't scan 16 MB of the OS's code (~0.4 s on a
+ * CX, in a quiet run's quit: Bluetooth's stop). Another build, or other
+ * code there: not found here (the scan's to look). */
+u32 nspire_os_test_known_sleep(void);
+#define SLEEP_HASH_TEST 0x13e2fde1u   /* (nspire_os.c SLEEP_HASH) */
+static void fake_sleep_code(u32 at)
+{
+  static const u32 head[3] = { 0xe92d4010u, 0xe24dd008u, 0xe1a04000u };
+  u32 h = 2166136261u, p = 16777619u, inv = p, i;
+  for (i = 0; i < 5; i++)
+    inv *= 2 - p * inv;   /* (Newton: p's inverse mod 2^32) */
+  for (i = 0; i < 15; i++)
+  {
+    u32 op = i < 3 ? head[i] : 0xe1a00000u + i;   /* (no branches: hashed as they are) */
+    set(at + i * 4, op);
+    h = (h ^ op) * p;
+  }
+  set(at + 15 * 4, (SLEEP_HASH_TEST * inv) ^ h);
+}
+
+static void case_known_sleep(void)
+{
+  u32 last;
+  calculator(0);
+  set(0x10000020u, 0x103b1e60u);   /* 4.5.0.1180 CAS CX */
+  fake_sleep_code(0x103b11d0u);
+  last = *fake_reg(0x103b11d0u + 15 * 4);
+  CHECK((last & 0x0e000000u) != 0x0a000000u, "known sleep: the test's last word is no branch: %08x", (unsigned)last);
+  CHECK(nspire_os_test_known_sleep() == 0x103b11d0u, "known sleep: 4.5.0.1180 CAS CX: at 103b11d0, no scan: %08x",
+        (unsigned)nspire_os_test_known_sleep());
+  set(0x103b11d0u + 8 * 4, 0xe1a00001u);
+  CHECK(nspire_os_test_known_sleep() == 0, "known sleep: other code there: not taken (the scan's)");
+  fake_sleep_code(0x103b11d0u);
+  set(0x10000020u, 0x103b1860u);   /* 4.5.0.1180 CX (not a logged one) */
+  CHECK(nspire_os_test_known_sleep() == 0, "known sleep: an OS build not known: the scan's");
+  calculator(1);
+  set(0x10000020u, 0x10429ec0u);   /* 6.4.0.74 CX II */
+  fake_sleep_code(0x1042926cu);
+  CHECK(nspire_os_test_known_sleep() == 0x1042926cu, "known sleep: 6.4.0.74 CX II: at 1042926c: %08x",
+        (unsigned)nspire_os_test_known_sleep());
+}
+
 static void case_sleep_hold(void)
 {
   int before;
@@ -566,6 +611,7 @@ static void case_sleep_hold(void)
 int main(void)
 {
   run("sleep_hold", case_sleep_hold);
+  run("known_sleep", case_known_sleep);
   run("tick_cx2", case_tick_cx2);
   run("tick_reload", case_tick_reload);
   run("tick_cx", case_tick_cx);

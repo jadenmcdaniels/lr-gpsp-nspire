@@ -19,6 +19,8 @@
 #include "nspire_os.h"
 #include "nspire_frameskip.h"
 #include "nspire_frontend.h"
+#include "nspire_latency.h"
+#include "nspire_padlog.h"
 
 #include <os.h>
 
@@ -89,7 +91,12 @@ static const u32 pad_arrows[4] = { 0x00010000, 0x00100000, 0x00400000, 0x0004000
  * normal play; the keypad's words and the USB pad still every frame. Normal
  * play, menus and waits: a scan every poll, as before. */
 static int frame_poll;            /* keys_poll called by nspire_input_frame */
+static uint32_t input_frames;     /* (r19-lat) the game frames' reads: Bluetooth's read-ahead once a frame, the mark */
 static int touchpad_kept;         /* touchpad_last/touchpad_at hold a fast forward scan */
+/* (2026-12-11) the late latch (nspire_input_vblank): the frame read's touchpad (no pad arrows), its game
+ * frame (0: none since the menus), and its buttons with the turbo-held ones among them */
+static u32 frame_touchpad, latch_frame, frame_out, frame_turbo;
+u32 nspire_input_latches;          /* (the late latches taken: the perf log, the tests) */
 static u32 touchpad_last, touchpad_at;
 
 static u32 touchpad_arrows(void)
@@ -185,10 +192,14 @@ void keys_poll(void)
     touchpad_pressed = touchpad_arrows();
     touchpad_kept = 0;
   }
-  pad = nspire_usbpad_keys();
-  /* Bluetooth's pads ORed in, its run loop; nothing (a compare) without a dongle */
+  frame_touchpad = touchpad_pressed;
+  nspire_latency_read();
+  pad = frame_poll ? nspire_usbpad_frame_keys() : nspire_usbpad_keys();
+  /* Bluetooth's pads ORed in, its run loop; nothing (a compare) without a dongle. A game frame's read
+   * passes the frame's number (1..2^30): the reports waiting in the dongle's port read once a frame */
   if (!NSPIRE_BT_IDLE())
-    pad |= nspire_bt_glue_poll(frame_poll);
+    pad |= nspire_bt_glue_poll(frame_poll ? 1 + (int)(input_frames & 0x3FFFFFFF) : 0);
+  nspire_input_latency_mark(NSPIRE_LAT_PADS, frame_poll ? input_frames : 0);
   nspire_drive_poll();
   for (i = 0; i < 4; i++)
     if (pad & (1u << i))
@@ -338,8 +349,12 @@ static int pad_job(int action, int (*test)(unsigned))
   if (!current_keys[KEY_WORDS - 1] || has_pad_binding(action))
     return 0;
   for (i = 0; i < sizeof(pad_jobs) / sizeof(pad_jobs[0]); i++)
-    if (pad_jobs[i][1] == action && test(pad_jobs[i][0]) && !key_is_bound(pad_jobs[i][0]))
-      return 1;
+    if (pad_jobs[i][1] == action)
+    {
+      unsigned key = keys_pad_face(pad_jobs[i][0]);   /* (Settings > Controller: A and B swapped) */
+      if (test(key) && !key_is_bound(key))
+        return 1;
+    }
   return 0;
 }
 
@@ -554,6 +569,298 @@ static void volume_keys(void)
 }
 
 
+/* The GBA buttons the keys held now give (after find_held_combos): the arrows are the D-pad; then each
+ * button's keys, and its turbo's (*turbo). (r19: 7 9 1 3 do nothing unless the player binds them: until r19 they
+ * were the diagonals, whatever the Keys page said: by default only 8 4 5 6 are bound.) */
+static u32 held_buttons(u32 *turbo)
+{
+  u32 b = 0, t = 0;
+  int i;
+
+  if (key_down(KEY_UP)) b |= BUTTON_UP;
+  if (key_down(KEY_DOWN)) b |= BUTTON_DOWN;
+  if (key_down(KEY_LEFT)) b |= BUTTON_LEFT;
+  if (key_down(KEY_RIGHT)) b |= BUTTON_RIGHT;
+  for (i = 0; i < GBA_BUTTONS; i++)
+  {
+    if (action_held(i))
+      b |= gba_button_bits[i];
+    if (action_held(TURBO_OF(i)))
+      t |= gba_button_bits[i];
+  }
+  *turbo = t;
+  return b;
+}
+
+static u32 no_opposites(u32 b)
+{
+  /* Opposite directions together are neither. */
+  if ((b & (BUTTON_UP | BUTTON_DOWN)) == (BUTTON_UP | BUTTON_DOWN))
+    b &= ~(BUTTON_UP | BUTTON_DOWN);
+  if ((b & (BUTTON_LEFT | BUTTON_RIGHT)) == (BUTTON_LEFT | BUTTON_RIGHT))
+    b &= ~(BUTTON_LEFT | BUTTON_RIGHT);
+  return b;
+}
+
+#ifdef NSPIRE_HOST
+int host_latency_before(void) __attribute__((weak));
+#endif
+
+/* ---- (2026-12-12) The latency meter: what each controller's input takes in play, for the logs ----
+ *
+ * At each of gpSP's looks at the controllers in a game frame (the frame's read, the frame's wait about once a ms,
+ * the vertical blank's latch) the four sources' report counts and buttons (USB slots 0 1, Bluetooth slots 0 1):
+ * reports' rate and longest gap; the gaps between looks; a press (the buttons changed) from the look that first had
+ * it to the vertical blank that gave it to the game. Every LM_PERIOD of play (and at a menu, after LM_MIN_PLAY),
+ * one pad log line a controller (PL_LATENCY: "latency P1 (Bluetooth): ..."), in the Bluetooth live log as well. */
+#define LM_SRCS     4
+#define LM_BINS     80                               /* half ms each: 0-40 ms */
+#define LM_PERIOD   (10u * NSPIRE_TICK_HZ)
+#define LM_MIN_PLAY (3u * NSPIRE_TICK_HZ)
+#define LM_GAP_MAX  (NSPIRE_TICK_HZ / 10)            /* a look gap longer than this: not play (a menu, a load) */
+#define LM_01MS(t)  ((u32)((u64)(t) * 10000u / NSPIRE_TICK_HZ))
+
+struct lm_src
+{
+  int on, have_new, press_pending;
+  u32 reports, buttons, last_new_at, press_at;
+  u32 play, n_reports, gap_max, n_press, press_max;  /* (play: ticks of play while it was in) */
+  u16 hist[LM_BINS];
+};
+static struct lm_src lm[LM_SRCS];
+static u32 lm_look_at, lm_play, lm_look_n, lm_look_max;
+u32 nspire_input_lm_lines;   /* (latency lines logged: the tests) */
+
+static int lm_peek(int i, uint32_t *reports, uint32_t *buttons)
+{
+  if (i < 2)
+    return nspire_usbpad_peek(i, reports, buttons);
+  return !NSPIRE_BT_IDLE() && nspire_bt_glue_peek(i - 2, reports, buttons);
+}
+
+static void lm_look(void)
+{
+  u32 now = nspire_ticks(), d = 0;
+  uint32_t r, b;
+  int i;
+
+  if (lm_look_at && now - lm_look_at < LM_GAP_MAX)
+  {
+    d = now - lm_look_at;
+    lm_play += d;
+    lm_look_n++;
+    if (d > lm_look_max)
+      lm_look_max = d;
+  }
+  lm_look_at = now;
+  for (i = 0; i < LM_SRCS; i++)
+  {
+    struct lm_src *m = &lm[i];
+    if (!lm_peek(i, &r, &b))
+    {
+      m->on = 0;
+      continue;
+    }
+    if (!m->on)
+    {
+      m->on = 1;
+      m->reports = r;
+      m->buttons = b;
+      m->have_new = m->press_pending = 0;
+      continue;
+    }
+    m->play += d;
+    if ((s32)(r - m->reports) < 0)
+      m->reports = r;                                /* (another source's count, a pad anew: from here) */
+    else if (r != m->reports)
+    {
+      if (m->have_new && now - m->last_new_at < LM_GAP_MAX && now - m->last_new_at > m->gap_max)
+        m->gap_max = now - m->last_new_at;
+      m->n_reports += r - m->reports;
+      m->reports = r;
+      m->last_new_at = now;
+      m->have_new = 1;
+    }
+    if (b != m->buttons)
+    {
+      m->buttons = b;
+      if (!m->press_pending)
+      {
+        m->press_pending = 1;
+        m->press_at = now;
+      }
+    }
+  }
+}
+
+static u32 lm_hist_at(const struct lm_src *m, u32 part, u32 of)
+{
+  u32 want = (m->n_press * part + of - 1) / of, seen = 0, i;
+
+  for (i = 0; i < LM_BINS; i++)
+    if ((seen += m->hist[i]) >= want && want)
+      return i * 5 + 2;                              /* (0.1 ms: the bin's middle) */
+  return LM_BINS * 5;
+}
+
+static void lm_emit(void)
+{
+  int i;
+
+  if (lm_play >= LM_MIN_PLAY && lm_look_n)
+    for (i = 0; i < LM_SRCS; i++)
+    {
+      struct lm_src *m = &lm[i];
+      uint32_t w[6];
+      u32 gap, look, med, p90;
+      if (!m->on || !m->n_reports || m->play < LM_MIN_PLAY)
+        continue;
+      gap = LM_01MS(m->play) / m->n_reports;
+      look = LM_01MS(lm_play) / lm_look_n;
+      med = m->n_press ? lm_hist_at(m, 1, 2) : 0;
+      p90 = m->n_press ? lm_hist_at(m, 9, 10) : 0;
+      w[0] = m->n_reports;
+      w[1] = (gap > 0xFFFF ? 0xFFFF : gap) << 16 | (LM_01MS(m->gap_max) & 0xFFFF);
+      w[2] = (look > 0xFFFF ? 0xFFFF : look) << 16 | (LM_01MS(lm_look_max) & 0xFFFF);
+      w[3] = m->n_press;
+      w[4] = med << 16 | (LM_01MS(m->press_max) & 0xFFFF);
+      w[5] = ((gap / 2 + look / 2 + med) & 0xFFFF) << 16 | ((gap / 2 + look / 2 + p90) & 0xFFFF);
+      nspire_padlog_add6(PL_LATENCY, i < 2 ? 1 : 2, i & 1, (int)(m->play / NSPIRE_TICK_HZ), w);
+      nspire_input_lm_lines++;
+    }
+  for (i = 0; i < LM_SRCS; i++)
+  {
+    lm[i].play = lm[i].n_reports = lm[i].gap_max = lm[i].n_press = lm[i].press_max = 0;
+    memset(lm[i].hist, 0, sizeof(lm[i].hist));
+  }
+  lm_play = lm_look_n = lm_look_max = 0;
+}
+
+/* the vertical blank gave the game the buttons: each press waiting, its time */
+static void lm_game_took(void)
+{
+  u32 now = nspire_ticks();
+  int i;
+
+  for (i = 0; i < LM_SRCS; i++)
+  {
+    struct lm_src *m = &lm[i];
+    u32 a, bin;
+    if (!m->on || !m->press_pending)
+      continue;
+    a = now - m->press_at;
+    m->press_pending = 0;
+    if (a >= LM_GAP_MAX)
+      continue;                                      /* (across a menu or a load: not play) */
+    bin = (u32)((u64)a * 2000u / NSPIRE_TICK_HZ);
+    m->hist[bin < LM_BINS ? bin : LM_BINS - 1]++;
+    m->n_press++;
+    if (a > m->press_max)
+      m->press_max = a;
+  }
+  if (lm_play >= LM_PERIOD)
+    lm_emit();
+}
+
+/* a menu, a load: the stretch so far logged if long enough; the sources seen afresh after */
+static void lm_break(void)
+{
+  int i;
+
+  lm_emit();
+  lm_look_at = 0;
+  for (i = 0; i < LM_SRCS; i++)
+    lm[i].on = 0;
+}
+
+static int lm_wanted(void)
+{
+  return latch_frame && serial_mode != SERIAL_MODE_GBP && nspire_pace != PACE_FAST_FORWARD;
+}
+
+/* (2026-12-12) The frame's wait, about once a ms (nspire_wait_poll, set by nspire_frameskip.c for the wait): the
+ * controllers' interrupt windows and their reports taken (the newest one is the one the next read has), and the
+ * meter's look. */
+void nspire_input_wait_look(void)
+{
+  if (!lm_wanted())
+    return;
+#ifdef NSPIRE_HOST
+  if (host_latency_before && host_latency_before())
+    return;
+  {
+    const char *e = getenv("GPSP_HOST_WAIT_LOOK");
+    if (e && *e == '0')
+      return;   /* (GPSP_HOST_WAIT_LOOK=0: aad7ac7's wait, for the tests' comparison) */
+  }
+#endif
+  nspire_usbpad_wait_look();
+  if (!NSPIRE_BT_IDLE())
+    nspire_bt_glue_wait_look();
+  lm_look();
+}
+
+#ifdef NSPIRE_HOST
+void host_latency_vblank(uint32_t frame) __attribute__((weak));
+void host_hw_vblank(void) __attribute__((weak));
+#endif
+
+/* (2026-12-11) The late latch: the GBA's buttons again at the frame's vertical blank (the core's enter_vblank),
+ * where a game reads KEYINPUT (its VBlank interrupt, or its main loop right after VBlankIntrWait). The frame's
+ * read (nspire_input_frame) comes before the frame's wait and its emulation down to line 160: a press then was
+ * that much older when the game saw it (the wait and ~70% of the emulation: ~10 ms of a 16.7 ms frame at 6 ms
+ * of emulation). Here: the keypad's words, the USB controllers' newest report (a moment of interrupts:
+ * nspire_usbpad_latch_keys), the Bluetooth pads' (nspire_bt_glue_latch), the touchpad as the frame read had it,
+ * through the same bindings, into REG_P1. Left to the frame read: hotkeys and edges (current_keys put back),
+ * the keypad interrupt (old_key untouched: trigger_key as before), turbo's phase (a turbo-held button as the
+ * frame read had it). Not with the GBP's start-up pattern. */
+void nspire_input_vblank(void)
+{
+  u32 saved[KEY_WORDS], pad, tp, buttons, turbo;
+  int i;
+
+#ifdef NSPIRE_HOST
+  if (host_hw_vblank)
+    host_hw_vblank();   /* (gpsp-host: the frame's emulation time up to line 160) */
+  if (host_latency_vblank)
+    host_latency_vblank(latch_frame);
+  if (host_latency_before && host_latency_before())
+    return;   /* (GPSP_HOST_LATENCY=before: the frame read alone, for the tests' comparison) */
+  {
+    const char *e = getenv("GPSP_HOST_LATCH");
+    if (e && *e == '0')
+      return;   /* (GPSP_HOST_LATCH=0: 8ccdf7c's paths, no latch) */
+  }
+#endif
+  if (!latch_frame || serial_mode == SERIAL_MODE_GBP || nspire_pace == PACE_FAST_FORWARD)
+    return;   /* (fast forward: the frame read alone, the CPU for the game) */
+  pad = nspire_usbpad_latch_keys();
+  if (!NSPIRE_BT_IDLE())
+    pad |= nspire_bt_glue_latch();
+  nspire_input_latency_mark(NSPIRE_LAT_PADS, latch_frame);
+  tp = frame_touchpad;
+  for (i = 0; i < 4; i++)
+    if (pad & (1u << i))
+      tp |= pad_arrows[i];
+  memcpy(saved, current_keys, sizeof(saved));
+  current_keys[0] = HW_READ(HW_KEYPAD) | (on_key_pressed() ? 0x200 : 0);
+  current_keys[1] = HW_READ(HW_KEYPAD + 4);
+  current_keys[2] = HW_READ(HW_KEYPAD + 8);
+  current_keys[3] = (HW_READ(HW_KEYPAD + 12) & TOUCHPAD_KEYS_MASK) | tp;
+  current_keys[4] = pad & ~0xFu;
+  for (i = 0; i < KEY_WORDS; i++)
+    current_keys[i] &= ~masked_keys[i];
+  find_held_combos();
+  buttons = held_buttons(&turbo);
+  buttons = no_opposites(buttons | (frame_out & frame_turbo & turbo));
+  memcpy(current_keys, saved, sizeof(saved));
+  find_held_combos();
+  write_ioreg(REG_P1, (~buttons) & 0x3FF);
+  nspire_input_latches++;
+  lm_look();
+  lm_game_took();
+}
+
 /* Reads the keys for a frame: sets the GBA's buttons and returns the hotkeys
  * just pressed, one bit per action (1 << ACTION_MENU, ...). */
 u32 nspire_input_frame(void)
@@ -561,31 +868,20 @@ u32 nspire_input_frame(void)
   u32 gba_buttons = 0, turbo = 0, hotkeys = 0;
   int i;
 
+  if (!++input_frames)
+    input_frames = 1;
   frame_poll = 1;
   keys_poll();
   frame_poll = 0;
   find_held_combos();
 
-  /* The arrows are the D-pad; then each button's keys, and its turbo's. (r19: 7 9 1 3 do nothing unless
-   * the player binds them: until r19 they were the diagonals, whatever the Keys page said; by default only
-   * 8 4 5 6 are bound, and 7 9 1 3 stay blank unless the player binds them.) */
-  if (key_down(KEY_UP)) gba_buttons |= BUTTON_UP;
-  if (key_down(KEY_DOWN)) gba_buttons |= BUTTON_DOWN;
-  if (key_down(KEY_LEFT)) gba_buttons |= BUTTON_LEFT;
-  if (key_down(KEY_RIGHT)) gba_buttons |= BUTTON_RIGHT;
-  for (i = 0; i < GBA_BUTTONS; i++)
-  {
-    if (action_held(i))
-      gba_buttons |= gba_button_bits[i];
-    if (action_held(TURBO_OF(i)))
-      turbo |= gba_button_bits[i];
-  }
-  gba_buttons = nspire_turbo_buttons(gba_buttons, turbo);
-  /* Opposite directions together are neither. */
-  if ((gba_buttons & (BUTTON_UP | BUTTON_DOWN)) == (BUTTON_UP | BUTTON_DOWN))
-    gba_buttons &= ~(BUTTON_UP | BUTTON_DOWN);
-  if ((gba_buttons & (BUTTON_LEFT | BUTTON_RIGHT)) == (BUTTON_LEFT | BUTTON_RIGHT))
-    gba_buttons &= ~(BUTTON_LEFT | BUTTON_RIGHT);
+  gba_buttons = held_buttons(&turbo);
+  gba_buttons = no_opposites(nspire_turbo_buttons(gba_buttons, turbo));
+  frame_out = gba_buttons;
+  frame_turbo = turbo;
+  latch_frame = input_frames;
+  if (lm_wanted())
+    lm_look();
 
   if (serial_mode == SERIAL_MODE_GBP)
   {
@@ -608,6 +904,7 @@ u32 nspire_input_frame(void)
   if (pad_menu_pressed())
     hotkeys |= 1u << ACTION_MENU;
   volume_keys();
+  nspire_brightness_watch();
   nspire_usbpad_frame(hotkeys);
   if (!NSPIRE_BT_IDLE())
     nspire_bt_glue_frame(hotkeys);
@@ -618,6 +915,8 @@ u32 nspire_input_frame(void)
 /* The buttons the game sees while it's paused (menus, loading). */
 void nspire_input_release_all(void)
 {
+  latch_frame = 0;   /* (the late latch: none until the game's next frame read) */
+  lm_break();
   old_key = 0;
   write_ioreg(REG_P1, 0x3FF);
 }
@@ -743,6 +1042,7 @@ gui_action_type get_gui_input(void)
     nspire_brightness_step(1);
   if (hotkey_pressed(ACTION_DIMMER))
     nspire_brightness_step(-1);
+  nspire_brightness_watch();
 
   if (key_pressed(KEY_CLICK) || key_pressed(KEY_ENTER))
     return CURSOR_SELECT;

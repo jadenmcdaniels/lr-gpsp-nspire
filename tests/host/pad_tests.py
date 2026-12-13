@@ -16,7 +16,7 @@ import struct
 import subprocess
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.realpath(__file__))   # (the real path: gpsp-host names its folders by it)
 sys.path.insert(0, HERE)
 import host_tests as H  # noqa: E402
 import r19nav as N  # noqa: E402
@@ -691,7 +691,8 @@ def test_exit_untouched():
         check_shutdown(r, "exit untouched " + name)
     # a pad offered in the run, gone 2 s before the quit: the pad driver's stop is quiet as before (EXIT-3), the
     # sound's and the drive's are their usual ones (a callback of theirs may have run)
-    r = H.Run("exit_offered_before").run(START_GAME + "pad in xinput\nwait 1\npad out\nwait 2\npress Q\nwait 1\n"
+    # (2026-12-02: 6 s after the pull, past the departure's 5 s the quit would wait out first)
+    r = H.Run("exit_offered_before").run(START_GAME + "pad in xinput\nwait 1\npad out\nwait 6\npress Q\nwait 1\n"
                                          "note after\nquit\n")
     marker = run_marker(r)
     H.check("pad driver shut down (no wait)" in marker and "USB audio shut down (no wait)" not in marker and
@@ -2287,7 +2288,296 @@ def test_pad_power_held():
             "pad power os start: the power's coming said with its time, no try ended:\n%s" %
             "\n".join(l for l in text.splitlines() if "try ended" in l or "power" in l or "status:" in l))
 
-TESTS = [test_r13_quit_order_and_audio_ff, test_r11w_exit_bounded, test_r11w_volume_keys, test_s8_budgets, test_s8_latency, test_pad_play, test_pad_one_source, test_pad_menu, test_pad_bind, test_pad_turbo, test_pad_no_doubles, test_pad_two,
+
+RX_WORDS = "8BitDo receiver in: switch its controller on (2.4 GHz mode). It then appears by itself."
+
+
+def receiver_run(name, hub):
+    """The 8BitDo receiver with its controller off (2dc8:6013), on the
+    calculator's adapter or on a hub; 4 s later its controller is switched on:
+    the receiver leaves the bus and comes back as 2dc8:310b (the pad). The
+    Controller page is open all along, A is held after it."""
+    plug = ("pad port 1\nwait 1\npad hub in\npad hub stale\nwait 2\n" if hub else "") + "pad in receiver\n"
+    return H.Run(name).run(START_GAME + "press menu\nwait 0.3\n" + CONTROLLER_PAGE + plug + "wait 4\n"
+                           "pad receiver on\nwait 3\npress esc\nwait 0.5\npress esc\nwait 0.5\npress esc\nwait 1\n" +
+                           held_peek("Pad_A", "a") + "quit\n")
+
+
+def test_receiver_idle():
+    """A receiver whose controller is off is not a failure: the page says in one
+    sentence what to switch on, the pad log says it once, nothing is claimed
+    or toasted as a problem; switched on, the receiver leaves and comes back as
+    the pad, which attaches by itself (no pull, no "didn't start", no unplug
+    said, no power restart), its buttons reaching the game; on the adapter and
+    on a hub."""
+    for hub in (False, True):
+        name = "receiver idle (%s)" % ("on a hub" if hub else "on the adapter")
+        r = receiver_run("receiver_idle_" + ("hub" if hub else "port"), hub)
+        pages = page_lines(r)
+        idle = [f for _, v, f, _ in pages if v == "receiver_idle"]
+        H.check(idle and idle[-1].get("top") == RX_WORDS, "%s: the page's words: %s" %
+                (name, [f.get("top") for f in idle][-1:] or sorted(set(v for _, v, _, _ in pages))))
+        H.check(any(RX_WORDS in f.get("said", "") for f in idle), "%s: the sentence under the list: %s" %
+                (name, [f.get("said") for f in idle][-1:]))
+        text = pad_file(r)
+        rx = [l for l in text.splitlines() if "receiver:" in l]
+        H.check(text.count("is a receiver with no controller linked") == 2 and
+                "8BitDo receiver: switch its controller on (2.4 GHz mode)" in text,
+                "%s: the pad log says it once (its line and the milestones' copy):\n%s" % (name, "\n".join(rx)))
+        H.check("2dc8:6013 interface 03/00/00 -> a receiver waiting for its controller (left alone) (-7)" in text,
+                "%s: the offer's line says what the driver answered:\n%s" %
+                (name, "\n".join(l for l in text.splitlines() if "6013" in l)))
+        H.check("receiver: its controller came as 2dc8:310b" in text, "%s: the pad's coming said:\n%s" % (name, "\n".join(rx)))
+        t_on = [t for t, x in pad_log(r) if x.startswith("pad receiver on")]
+        t_pad = [t for t, v, f, _ in pages if v == "working" and t_on and t >= t_on[0]]
+        H.check(t_on and t_pad and t_pad[0] - t_on[0] <= 2.0,
+                "%s: the pad listed as working %s s after its controller was switched on" %
+                (name, round(t_pad[0] - t_on[0], 2) if t_on and t_pad else None))
+        H.check(any(f.get("Driver", "").startswith("said no: left alone: a receiver") for f in idle),
+                "%s: the Details' driver line: %s" % (name, [f.get("Driver") for f in idle][-1:]))
+        H.check(p1(r, "a") == "A", "%s: its A reaches the game: %s" % (name, p1(r, "a")))
+        osd = [t[4:] for _, t in pad_log(r) if t.startswith("osd ")]
+        for bad in ("USB problem: Settings > Controller", "A hub device didn't start: try another port",
+                    "Unplug the USB device and plug it in again"):
+            H.check(bad not in osd, "%s: \"%s\" never said: %s" % (name, bad, osd))
+        for bad in ("try ended: the device was unplugged", "try ended: the OS offered nothing", "not supported",
+                    "try ended: the arbiter gave up"):
+            H.check(bad not in text, "%s: the pad log never says \"%s\"" % (name, bad))
+        H.check(not [x for _, x in pad_log(r) if x.startswith("reenum cycle")], "%s: no power restart" % name)
+        H.check("try ended: a receiver waiting for its controller" in text or hub,
+                "%s: the try ends as a receiver's, nothing failed" % name)
+
+
+def test_port_left_suspended():
+    """A CX II log (492b4be, two runs): a device on the adapter at gpSP's start,
+    the OS's controller stopped and the port suspended under it (USBCMD
+    00080000, PORTSC 0000088d). Its suspend bit stayed through the pull, the
+    transceiver's wake, the power restarts and every later plug (each device
+    enabled and suspended, 0000088d, never offered) until the adapter came
+    out. The model's "pad suspend sticky" keeps that bit until a port resume.
+    gpSP resumes the port (force port resume), then the power restart
+    re-enumerates the device: at the start, and for a controller plugged in
+    after the first one was pulled."""
+    start = "pad suspend sticky\npad port 1\npad preplug xinput\npad asleep\n" + START_GAME
+    cases = (("at the start", "port_susp_start", start + "wait 12\n", "Xbox 360"),
+             ("a pad plugged in after", "port_susp_later",
+              start + "wait 8\npad out\nwait 3\npad in switchpro\nwait 12\n", "Switch Pro"))
+    for name, run, script, kind in cases:
+        name = "port left suspended, " + name
+        r = H.Run(run).run(script + held_peek("Pad_A", "a") + "quit\n")
+        H.check(p1(r, "a") == "A", "%s: the controller works: %s" % (name, p1(r, "a")))
+        H.check("Controller connected (%s)" % kind in [t for _, t in toasts(r)],
+                "%s: connected: %s" % (name, toasts(r)))
+        text = pad_file(r)
+        res = [l for l in text.splitlines() if "the port was suspended under" in l]
+        H.check(res and "resumed" in res[0], "%s: the pad log says the port was resumed:\n%s" % (name, "\n".join(res)))
+        model = [x for _, x in pad_log(r) if x.startswith("port: ")]
+        H.check(any(x.startswith("port: resumed") for x in model) and not any("must never" in x or "change bit written 1" in x
+                                                                              for x in model),
+                "%s: the model's port resumed, no change bit cleared: %s" % (name, model))
+
+
+def test_xinput_in_first():
+    """Both models open XInput IN before OUT. The pad log shows the driver's
+    transfer counts for a silent pad."""
+    r = H.Run("cx_in_first").run(START_GAME + "wait 1\nquit\n", options=("--model", "cx"))
+    H.check(any(x == "config: in_first=1" for _, x in pad_log(r)), "cx in first: the CX asks for it: %s" %
+            [x for _, x in pad_log(r) if x.startswith("config")])
+    r = H.Run("cx2_in_first").run(START_GAME + "wait 1\nquit\n")
+    H.check(any(x == "config: in_first=1" for _, x in pad_log(r)), "cx2 in first: the CX II asks for it: %s" %
+            [x for _, x in pad_log(r) if x.startswith("config")])
+    r = H.Run("cx_silent_counts").run(START_GAME + "pad reports silent on\npad in xinput\nwait 5\nquit\n",
+                                      options=("--model", "cx"))
+    text = pad_file(r)
+    H.check("has sent NO REPORT" in text and "pad: the driver's counts then: IN completions with data" in text,
+            "cx in first: the silent pad's counts:\n%s" % "\n".join(l for l in text.splitlines() if "pad:" in l))
+
+
+def exit_written(r):
+    """The files the exit opened to write or append (gpsp-host's count from
+    nspire_exit_begin on), Bluetooth's own logs left out."""
+    names = r.report.get("exit_files_written", "-")
+    return [n for n in names.split(",") if n and n != "-" and not n.startswith("gpsp_bt")]
+
+
+def test_exit_quiet_run():
+    """A quiet run's quit (nothing on the USB port all run, no link): its
+    diagnostics are written only when they have something to say. Measured on
+    a CX (492b4be): the exit trail ~25 lines of ~26 ms, the pad log 489 ms,
+    the folder file 209, state times 214, the link log's first write (its
+    rotation, the last run's look) in "the marker and the link log's last
+    lines 262", 7 stats for the file list. Now: the trail's first line only,
+    no pad log, no folder file (the same folder as the start read, in
+    whatever form: compared in memory), no
+    state times (the resume and the quit's save: routine, under 1 s), no
+    link log (the exit's lines are in the marker), no stats; the state save
+    at the quit, the marker and the after-the-hand-back file remain. A
+    controller plugged in: all of it as before. After a run that did not
+    end, the log written (it says so). A step slower than 1 s in a quiet
+    run: the trail written from there."""
+    quit_q = "wait 6\npress Q\nwait 6\nnote after\nquit\n"
+    # the drive driver on, no drive (as on a calculator, where it always is: its start's entry in the pad log
+    # made every quit write that log)
+    a = H.Run("exit_quiet_a")
+    drive = {"GPSP_USB_IMAGE": os.path.join(a.out, "no-drive.img")}
+    a.run(START_GAME + quit_q, env=drive)
+    b = H.Run("exit_quiet_b", reuse=a).run(START_GAME + quit_q, env=drive)
+    name = "exit quiet run"
+    w = exit_written(b)
+    H.check("after" not in b.notes and run_marker(b).startswith("clean"), "%s: it quit, clean" % name)
+    for f in ("gpsp_pad.txt.tns", "gpsp_pad_prev.txt.tns", "gpsp_link.txt.tns", "gpsp_romdir.tns",
+              "gpsp_states_time.txt.tns"):
+        H.check(f not in w, "%s: %s not written: %s" % (name, f, w))
+    H.check(w.count("gpsp_exit.run") == 1 and w.count("gpsp_link_run.txt.tns") == 1,
+            "%s: the trail's first line and the marker written once each: %s" % (name, w))
+    H.check(any(".svs" in f for f in w), "%s: the state saved at the quit: %s" % (name, w))
+    # what is left (Bluetooth's own aside): the state's save (its file, 4 stats, the rename), the settings' look
+    # (a remove, a stat, 2 reads), the last run's marker and after-file read, the trail's line and its remove,
+    # the marker, the after-file: 16 (31 before: the state times, the folder file's read, the pad log and its
+    # rotation, the link log's first write and rotation, the trail's lines, the file list's stats)
+    calls = b.report.get("exit_file_call_list", "-").split(",")
+    ours = [c for c in calls if "gpsp_bt" not in c]
+    H.check(len(ours) <= 16, "%s: %d file calls in the exit (Bluetooth's aside; 16 at the most): %s" % (name, len(ours), ours))
+    H.check("file list looked at (unchanged: 0 name(s) looked at)" in run_marker(b),
+            "%s: the file list's names not looked up: %s" % (name, run_marker(b)[:1200]))
+    c = H.Run("exit_quiet_pad", reuse=a).run(START_GAME + "pad in xinput\n" + quit_q, env=drive)
+    w = exit_written(c)
+    H.check("gpsp_exit.run" in w and "gpsp_pad.txt.tns" in w and "gpsp_link.txt.tns" in w,
+            "%s: a controller in: the trail, the pad log and the link log written: %s" % (name, w))
+    # the folder file in another form than the OS's current folder gives (slashes, no closing one: the OS says
+    # \documents\gba\): the same folder, not written again
+    g = H.Run("exit_quiet_folder", reuse=a)
+    gba_real = os.path.realpath(g.gba)      # the folder as the OS names it, whatever link the tree was reached by
+    with open(g.save("gpsp_romdir.tns"), "w") as f:
+        f.write(gba_real)
+    g.run(START_GAME + quit_q, options=["--os-cwd", "1"], env=drive)
+    w = exit_written(g)
+    calls = g.report.get("exit_file_call_list", "-")
+    H.check("gpsp_romdir.tns" not in w and "read:gpsp_romdir.tns" not in calls and
+            open(g.save("gpsp_romdir.tns")).read() == gba_real,
+            "%s: the folder file the same folder in another form: not read nor written at the quit: %s" % (name, w))
+    # the last run did not end (its marker "running", as a first log write leaves it): a quiet run's exit
+    # writes the log with that said, before its own marker replaces the old one
+    e = H.Run("exit_quiet_after_crash", reuse=a)
+    with open(e.save("gpsp_link_run.txt.tns"), "w") as f:
+        f.write("running at clock 1700000001 s, build x\n")
+    e.run(START_GAME + quit_q, env=drive)
+    w = exit_written(e)
+    H.check("gpsp_link.txt.tns" in w and "the last run did not exit cleanly" in H.link_log(e),
+            "%s: after a run that did not end: the log written, with that: %s" % (name, w))
+    d = H.Run("exit_quiet_slow", reuse=a)
+    d.run(START_GAME + quit_q, env=dict(drive, GPSP_HOST_EXIT_WRITE_MS="1100", GPSP_HOST_EXIT_WRITE_FILE=".svs"))
+    w = exit_written(d)
+    steps = re.search(r"steps, ms: [^\n]*", run_marker(d))
+    H.check(w.count("gpsp_exit.run") >= 3 and run_marker(d).startswith("clean") and steps and
+            re.search(r"state saved 1[01]\d\d\b", steps.group(0)) and "timed out" not in steps.group(0),
+            "%s: the state's save slower than 1 s: the trail written from there: %s; %s" %
+            (name, w, steps.group(0)[:400] if steps else "-"))
+
+# ---- r19: Settings > Controller's swap of A and B ----
+
+# From the game: the menu, Settings' Controller tile, its page (enter), S, then back to the game (esc three times:
+# the page, Settings' tiles, the top row).
+SWAP_TOGGLE = ("press menu\nwait 0.3\n" + N.settings_tile("controller") + "press enter\nwait 0.6\nnote %s_before\n"
+               "press S\nwait 0.6\nnote %s_after\nshot %s_page\npress esc\nwait 0.3\npress esc\nwait 0.3\n"
+               "press esc\nwait 0.5\n")
+
+
+def swap_toggle(name):
+    return SWAP_TOGGLE % (name, name, name)
+
+
+def swap_face_peeks(tag):
+    """The pad's two bottom/right buttons, L1 and the calculator's own del key, as the game sees them."""
+    return "".join(held_peek(k, tag + k) for k in ("Pad_A", "Pad_B", "Pad_L1", "del"))
+
+
+def swap_menu_walk(a_key, b_key, tag):
+    """The pad alone in the menu: Home opens it (SAVES), up and left to SETTINGS' word; the key for the GBA's A
+    (enter) goes into its tiles and the key for B (esc) back to the word, and once more back to the game."""
+    return """press Pad_Home
+wait 0.5
+press Pad_Up
+wait 0.2
+press Pad_Left
+wait 0.2
+press %s
+wait 0.3
+note %s_in
+press %s
+wait 0.3
+note %s_back
+press %s
+wait 0.5
+note %s_out
+""" % (a_key, tag, b_key, tag, b_key, tag)
+
+
+def test_pad_swap_ab():
+    """Settings > Controller, S: a USB pad's A and B swap, in the game and in the menus; L1 and the
+    calculator's own keys don't; the Controller page says which in one line; it is kept for the next
+    start; a button bound by hand keeps what it was bound to."""
+    r = H.Run("pad_swap").run(START_GAME + "pad in xinput\nwait 0.5\n" + swap_face_peeks("off_") +
+                              swap_menu_walk("Pad_A", "Pad_B", "off_menu") +
+                              swap_toggle("on") + swap_face_peeks("on_") + "quit\n")
+    got = {k: p1(r, "off_" + k) for k in ("Pad_A", "Pad_B", "Pad_L1", "del")}
+    H.check(got == {"Pad_A": "A", "Pad_B": "B", "Pad_L1": "L", "del": "A"},
+            "pad swap: off by default, nothing changed: %s" % got)
+    H.check([r.notes["off_menu_in"]["ui"], r.notes["off_menu_back"]["ui"]] == ["Settings:0", "main:%d" % H.MAIN["settings"]],
+            "pad swap: off, in the menu A goes in and B goes back: %s %s" % (r.notes["off_menu_in"]["ui"], r.notes["off_menu_back"]["ui"]))
+    got = {k: p1(r, "on_" + k) for k in ("Pad_A", "Pad_B", "Pad_L1", "del")}
+    H.check(got == {"Pad_A": "B", "Pad_B": "A", "Pad_L1": "L", "del": "A"},
+            "pad swap: on, the game: the right button is B, the bottom one A, L1 and the calculator's keys as before: %s" % got)
+    pages = [(f.get("swap"), n) for _, _, f, n in page_lines(r)]
+    H.check(pages and pages[0][0] == "A and B: as marked" and any(x[0] == "A and B: swapped" for x in pages),
+            "pad swap: the page's line says as marked, then swapped: %s" % sorted(set(x[0] for x in pages)))
+    H.check(r.notes["on_before"]["ui"].startswith("controller:") and r.notes["on_after"]["ui"].startswith("controller:"),
+            "pad swap: S stays on the page: %s %s" % (r.notes["on_before"]["ui"], r.notes["on_after"]["ui"]))
+    # kept for the next start (word 69, bit 9), and in the menus too
+    cfg = H.read_words(r.save("gpsp.cfg.tns"))
+    H.check(len(cfg) == 82 and cfg[69] & 0x200 and cfg[69] & 0x5A000000 == 0x5A000000,
+            "pad swap: kept in the settings (word 69 bit 9): %x" % cfg[69])
+    again = H.Run("pad_swap_again", reuse=r).run(START_GAME + "pad in xinput\nwait 0.5\n" + swap_face_peeks("again_") +
+                                                swap_menu_walk("Pad_B", "Pad_A", "again_menu") + "quit\n")
+    got = {k: p1(again, "again_" + k) for k in ("Pad_A", "Pad_B")}
+    H.check(got == {"Pad_A": "B", "Pad_B": "A"}, "pad swap: still swapped after a restart: %s" % got)
+    H.check([again.notes["again_menu_in"]["ui"], again.notes["again_menu_back"]["ui"]] ==
+            ["Settings:0", "main:%d" % H.MAIN["settings"]],
+            "pad swap: swapped, in the menu the bottom button goes in and the right one back: %s %s"
+            % (again.notes["again_menu_in"]["ui"], again.notes["again_menu_back"]["ui"]))
+    H.check(again.notes["again_menu_out"]["ui"] == "", "pad swap: swapped, the right button leaves the menu: %s"
+            % again.notes["again_menu_out"]["ui"])
+    off = H.Run("pad_swap_off", reuse=again).run(START_GAME + "pad in xinput\nwait 0.5\n" + swap_toggle("off") +
+                                                swap_face_peeks("off2_") + "quit\n")
+    got = {k: p1(off, "off2_" + k) for k in ("Pad_A", "Pad_B")}
+    H.check(got == {"Pad_A": "A", "Pad_B": "B"}, "pad swap: S again, as marked again: %s" % got)
+    H.check(not H.read_words(off.save("gpsp.cfg.tns"))[69] & 0x200, "pad swap: off is kept off")
+
+
+def test_pad_swap_bound():
+    """A pad's buttons bound by hand (Settings > Keys, controller view) are never swapped: the swap only
+    changes which button the default A and B are. A on Pad Y by hand: swapped, Pad Y is still A, Pad A (B's
+    default now) is B, and Pad B (A's default, which is bound away) does nothing."""
+    head = START_GAME + "pad in xinput\nwait 0.5\npress menu\nwait 0.3\n" + N.settings_tile("keys") + \
+        "press enter\nwait 0.3\npress right\nwait 0.2\n" + "press down\n" * 4 + """press enter
+wait 0.2
+press Pad_Y
+wait 0.3
+press esc
+press esc
+press esc
+wait 0.5
+"""
+    r = H.Run("pad_swap_bound").run(head + held_peek("Pad_Y", "y0") + held_peek("Pad_A", "a0") + held_peek("Pad_B", "b0") +
+                                    swap_toggle("on") + held_peek("Pad_Y", "y1") + held_peek("Pad_A", "a1") +
+                                    held_peek("Pad_B", "b1") + "quit\n")
+    H.check([p1(r, "y0"), p1(r, "a0"), p1(r, "b0")] == ["A", "none", "B"], "pad swap bound: before: %s"
+            % [p1(r, "y0"), p1(r, "a0"), p1(r, "b0")])
+    H.check([p1(r, "y1"), p1(r, "a1"), p1(r, "b1")] == ["A", "B", "none"],
+            "pad swap bound: swapped, Pad Y is still A, Pad A is B, Pad B nothing: %s" % [p1(r, "y1"), p1(r, "a1"), p1(r, "b1")])
+
+
+TESTS = [test_r13_quit_order_and_audio_ff, test_r11w_exit_bounded, test_r11w_volume_keys, test_s8_budgets, test_s8_latency, test_pad_play, test_pad_one_source, test_pad_menu, test_pad_swap_ab, test_pad_swap_bound, test_pad_bind, test_pad_turbo, test_pad_no_doubles, test_pad_two,
          test_pad_settings, test_pad_os_time,
          test_pad_stale_hints, test_pad_failed, test_pad_replug_port, test_pad_attach_time, test_pad_attach_ends,
          test_pad_link_refused, test_pad_gated, test_pad_gated_quit, test_exit_untouched, test_exit_log_buffers, test_pad_toasts_wait, test_pad_no_timer, test_pad_log,
@@ -2299,7 +2589,8 @@ TESTS = [test_r13_quit_order_and_audio_ff, test_r11w_exit_bounded, test_r11w_vol
          test_pad4_running, test_pad4_os_time, test_pad4_wall, test_pad4_noconn, test_pad4_no_chase, test_pad4_in_turn,
          test_pad4_page, test_r11t_hc_never, test_r11t_menu_notice, test_r11t_kinds, test_r12_usb_wait,
          test_r10b_fail_then_good, test_r10b_halt, test_r10b_rounds,
-         test_pad_silent, test_pad_no_adapter, test_exit_trail, test_pad_power_held]
+         test_pad_silent, test_pad_no_adapter, test_exit_trail, test_pad_power_held, test_receiver_idle,
+         test_port_left_suspended, test_xinput_in_first, test_exit_quiet_run]
 
 
 def main():

@@ -320,14 +320,18 @@ void nspire_backup_drive_top_set(unsigned int top);
 /* How long the last saves and loads took, by part, to
  * gpsp_states_time.txt.tns in the saves folder (when gpSP closes). */
 void states_timing_flush(void);
+/* (r19-usb-quit) 1 before the start's resume load and the quit's save: the
+ * next save or load is a routine one, no reason alone for that file */
+extern int states_timing_routine;
 /* A menu's step and how long it took (ticks), for the same file: the paused
  * menu's opening, the file list's folder read. */
 void states_menu_note(const char *what, unsigned ticks);
 /* A line (printf style, under 160 bytes) for the timing file: a ROM load's steps. */
 void states_timing_note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
-/* The game's state in memory, for the speed test: states_snapshot returns a
- * buffer (free() it) or NULL; states_restore puts it back. */
+/* The game's state in memory (core_tests; the speed test that used it is gone,
+ * r19-size): states_snapshot returns a buffer (free() it) or NULL;
+ * states_restore puts it back. */
 void *states_snapshot(void);
 int states_restore(const void *snapshot);
 

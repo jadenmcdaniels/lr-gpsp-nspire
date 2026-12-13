@@ -193,6 +193,12 @@ int nspire_usb_reenumerate(int attempt);
  * suspended device on the port, or resets it). */
 int nspire_usb_phy_asleep(void);
 int nspire_usb_phy_wake(void);
+/* (r19-usb, nspire_usbcycle.c) A CX II port suspended under a connected,
+ * enabled device resumed (force port resume, RESUME_MS): 1 resumed, 0 the
+ * bit stayed or not now, -1 not this controller. */
+int nspire_usb_port_resume(void);
+/* (r19-usb) 1 a CX II, 0 a CX (Ndless's is_cx2, read once). */
+int nspire_os_cx2(void);
 /* The controller nspire_usbcycle.c drives: 2 a CX II's FOTG210, 1 a CX's
  * ChipIdea, 0 neither (gated off, or its reads are stale). */
 int nspire_usb_kind(void);

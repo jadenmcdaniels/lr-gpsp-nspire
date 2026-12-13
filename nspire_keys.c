@@ -217,6 +217,15 @@ void keys_add_default_if_free(key_binding bindings[NUM_ACTIONS][KEY_SLOTS], int 
   bindings[action][0].with = 0;
 }
 
+int nspire_pad_swap_ab;
+
+unsigned keys_pad_face(unsigned key)
+{
+  if (nspire_pad_swap_ab && (key == KEY_PAD_A || key == KEY_PAD_B))
+    return key == KEY_PAD_A ? KEY_PAD_B : KEY_PAD_A;
+  return key;
+}
+
 int keys_key_used(key_binding bindings[NUM_ACTIONS][KEY_SLOTS], unsigned key, int end)
 {
   int i, slot;

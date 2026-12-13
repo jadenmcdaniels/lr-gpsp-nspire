@@ -40,10 +40,13 @@ struct pad_driver_view
                               controller (a sound card's volume keys, a keyboard): not a failure */
   uint8_t hub;             /* hub (2026-11-16): a USB hub is on the adapter (nspire_usbhub_present) */
   uint8_t hub_busy;        /* ...and the OS is at work on a device behind it right now */
+  uint8_t hub_supply_off;  /* the OS cut the dock's supply while the OTG adapter stayed in */
   uint8_t os_stuck;        /* the OS's USB has stopped: it enables the port and offers nothing any more
                               (the glue's watch_stuck) */
   uint8_t silent;          /* (r19-usb) a pad is attached and has sent no report in the PAD_SILENT_MS after
                               its attach (the glue's note_input): attached is not working */
+  uint8_t receiver;        /* (r19-usb) a receiver's idle identity is in (the driver's USBPAD_OS_NO_IDLE):
+                              its controller to be switched on; it comes back as the pad by itself */
   uint16_t vid, pid;       /* the latest offer */
   uint16_t ev_vid, ev_pid; /* that event's device */
   uint32_t matches, attaches;   /* the OS's calls into the driver, in all */
@@ -114,9 +117,12 @@ enum pad_verdict
   PV_SILENT,          /* (r19-usb) a controller is attached and has sent nothing since (r19's CX: an 8BitDo
                          "working" for 23 s with 0 reports): not a failing verdict (an untouched pad that reports
                          only what changes is silent too), no toast; its first report makes it PV_WORKING */
+  PV_RECEIVER_IDLE,   /* (r19-usb) a receiver with no controller linked (nspire-usbpad usbpad_idle_lookup: the
+                         8BitDo receiver's 2dc8:6013): not a failure, no toast; the words say what to switch on */
   PV_POWER_HELD,      /* (r19-usb) the adapter's end, its power turned on (a CX II's OTGCSR A_BUS_REQ set and
                          A_BUS_DROP clear, a CX's PORTSC port power) and not there (no A VBUS): what is plugged
                          in holds it down, or the port's supply failed; PV_NO_POWER is the power not asked for */
+  PV_DOCK_POWER_OFF,
   PV_COUNT
 };
 
@@ -168,6 +174,28 @@ void nspire_usbpad_status(struct pad_driver_view *d);
 #define PADSTATUS_TOAST_EMPTY_MS 8000
 #define PADSTATUS_TOAST_STAGE0_MS 3500   /* the arbiter's stage 0 younger than this may still cycle */
 #define PADSTATUS_TOAST_TEXT     "USB problem: Settings > Controller"
+#define PADSTATUS_DOCK_OFF_TOAST "Dock off. Plug OTG back in with one device."
+/* (r19-usb) A hub with no power of its own whose devices declare more current
+ * than it may pass on by the USB rules (nspire_usbhub_over_budget): the
+ * Controller page's sentence, the toast (once per plug: the toasts' 50
+ * characters), and the Bluetooth page's line (its radio only listens then). */
+#define PADSTATUS_HUBPOWER_TEXT  "Too much on this hub for the calculator's port: use a hub with its own power, or fewer " \
+                                 "devices."
+#define PADSTATUS_HUBPOWER_TOAST "Hub needs its own power, or fewer devices"
+#define PADSTATUS_HUBPOWER_BT    "Too much on the hub: Bluetooth only listens."
+/* (r19-usb) ...when a device on the hub declares more than its port gives (the OS then refuses it), and a
+ * device the OS began to set up on a hub port and dropped before offering it to any driver */
+#define PADSTATUS_DEV_POWER      "This controller asks for more power than this port gives: plug it into a hub " \
+                                 "with its own power."
+#define PADSTATUS_DEV_DROPPED    "The hub couldn't start this controller: plug it in again, or use a hub with its " \
+                                 "own power."
+/* (2026-12-11) ...and a controller that left the hub within seconds of its attach (an I/O error, then gone from
+ * its port: the hub's supply fell under a controller charging from it, the sound adapter beside it reset too):
+ * every wired controller on the test dock since Nov 21, none plugged straight into the adapter. A pull by hand
+ * looks the same in the logs: the page's sentence says "if", and no toast is put over a game for it. */
+#define PADSTATUS_PAD_LOSTPOWER  "A controller dropped off the hub right after it started. If you didn't unplug it, " \
+                                 "the hub is short of power: give the hub its own power (a charger in its power " \
+                                 "port), or plug the controller straight into the calculator's adapter."
 void nspire_padstatus_note(const struct pad_status *s, enum pad_verdict v);
 /* The toast's text when one is due now (and marks it said), else NULL. */
 const char *nspire_padstatus_toast_due(void);

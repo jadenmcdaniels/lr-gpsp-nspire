@@ -86,7 +86,7 @@ CORE_OBJS := $(addprefix $(BUILD)/core_,$(addsuffix .o,$(CORE_C))) $(BUILD)/core
 UNIT_FRONT := nspire_gbz nspire_stubs nspire_backup nspire_states nspire_fastdeflate nspire_ui nspire_turn nspire_keys nspire_bind nspire_config nspire_lines nspire_reuse \
               nspire_brightness nspire_game_list nspire_blend nspire_zip nspire_paths nspire_sram \
               nspire_selfstore nspire_rom_convert nspire_link nspire_link_speed nspire_tickrate nspire_usbport nspire_arbiter \
-              nspire_padstatus nspire_padlog nspire_osd
+              nspire_padstatus nspire_padlog nspire_osd nspire_usbquiet
 UNIT_OBJS  := $(CORE_OBJS) $(BUILD)/core_video.o \
               $(addprefix $(BUILD)/front_,$(addsuffix .o,$(UNIT_FRONT))) $(BUILD)/test_host_stubs.o \
               $(BUILD)/unit_bt_glue.o
@@ -99,12 +99,12 @@ HOST_FRONT := nspire_gbz nspire_stubs nspire_backup nspire_states nspire_fastdef
               nspire_paths nspire_selfstore nspire_rom_convert nspire_rom_manager nspire_link nspire_link_speed nspire_tickrate \
               nspire_usbpad_glue nspire_usbport nspire_arbiter nspire_usbcycle nspire_exit \
               nspire_padstatus nspire_padlog nspire_padpage nspire_drive nspire_drive_page nspire_audio nspire_audio_page nspire_devices nspire_drive_saves nspire_cheats \
-              nspire_bt_glue nspire_bt_page
+              nspire_bt_glue nspire_bt_page nspire_latency nspire_usbquiet
 HOST_OBJS  := $(CORE_OBJS) $(BUILD)/video_cc_renderer.o \
               $(addprefix $(BUILD)/front_,$(addsuffix .o,$(HOST_FRONT))) \
               $(BUILD)/host_main.o $(BUILD)/host_gui.o $(BUILD)/host_nspire.o \
               $(BUILD)/test_host_hw.o $(BUILD)/test_host_platform.o $(BUILD)/test_host_link.o \
-              $(BUILD)/test_host_usbpad.o $(DRIVE_OBJS) $(BT_HOST_OBJS)
+              $(BUILD)/test_host_usbpad.o $(BUILD)/test_host_latency.o $(DRIVE_OBJS) $(BT_HOST_OBJS)
 
 all: $(BUILD)/core_tests $(BUILD)/frontend_tests $(BUILD)/gpsp-host $(BUILD)/ui_preview $(BUILD)/os_tests $(BUILD)/memmap_tests $(BUILD)/file_replace_tests \
      $(DRIVE_OS_TESTS)
@@ -154,7 +154,7 @@ $(BUILD)/test_%.o: %.c | $(BUILD)
 # The link log's build id header (tools/build_id.sh), as the calculator's.
 $(ROOT)/nspire_build_id.h: FORCE
 	@sh $(ROOT)/tools/build_id.sh $@ $(USBPAD_DIR) $(if $(PAD_FLAGS:-DNSPIRE_NO_USBPAD=),1,0) $(ROOT)
-$(BUILD)/front_nspire_link.o $(BUILD)/front_nspire_padlog.o $(BUILD)/front_nspire_ui_screens.o: $(ROOT)/nspire_build_id.h
+$(BUILD)/front_nspire_link.o $(BUILD)/front_nspire_padlog.o $(BUILD)/front_nspire_bt_glue.o $(BUILD)/front_nspire_ui_screens.o: $(ROOT)/nspire_build_id.h
 .PHONY: FORCE
 FORCE:
 

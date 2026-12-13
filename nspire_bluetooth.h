@@ -55,6 +55,7 @@ struct bt_device
   u8 le;                  /* Bluetooth Low Energy */
   u8 what;                /* enum bt_what (r19-bt) */
   s8 rssi;                /* dBm, 0 not known: the page's order within a group (r19-bt) */
+  u8 auto_reconnect;      /* the last headphones are being reconnected in the background */
 };
 
 struct nspire_bt_ops
@@ -63,7 +64,8 @@ struct nspire_bt_ops
   int (*on)(void);
   void (*set_on)(int on);
   int (*searching)(void);
-  void (*search)(int start);                  /* start (1; 2: the page's own, again) or stop (0) a search */
+  void (*search)(int start);                  /* start (1 the player's; 2: the page's own, again; 3: the page's
+                                                 own as it opens) or stop (0) a search */
   int (*devices)(struct bt_device *out, int max);   /* everything paired or heard, any order (the page sorts) */
   int (*pair)(const char *address);           /* 1: started */
   int (*connect)(const char *address, int on);   /* a paired one: connect (1) or disconnect (0) */

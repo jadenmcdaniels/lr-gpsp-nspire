@@ -20,7 +20,7 @@ import subprocess
 import time
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.realpath(__file__))   # (the real path: gpsp-host names its folders by it)
 # GPSP_TEST_BUILD=build-san: the sanitizer build (make SAN=1, tests/san.sh).
 BUILD = os.environ.get("GPSP_TEST_BUILD", "build")
 HOST = os.path.join(HERE, BUILD, "gpsp-host")
@@ -31,7 +31,10 @@ PROGRAM = "_gpSP.tns"   # what gpsp-host runs as, in the game folder
 HANG = int(os.environ.get("GPSP_TEST_HANG", "300"))
 # GPSP_TEST_WORK=DIR: the runs' folders there (tests/gate.sh: one for each part, so that parts run
 # side by side; keep the path short, the link tests' sockets are in it).
-WORK = os.environ.get("GPSP_TEST_WORK") or os.path.join(HERE, BUILD, "host_tests")
+WORK = os.path.realpath(os.environ.get("GPSP_TEST_WORK") or os.path.join(HERE, BUILD, "host_tests"))
+if len(WORK) > 150:   # (gpsp-host names files after the game folder's path; the calculator's paths are 512 bytes)
+    sys.exit("host_tests: the runs' folder is %d characters long, more than the 150 the PC tests can take: set "
+             "GPSP_TEST_WORK to a shorter folder (%s)" % (len(WORK), WORK))
 
 # What the calculator's CPU spends, roughly (PocketSNES's measurements on
 # a CX II): a frame's emulation, a drawn line, turning a whole
@@ -1506,6 +1509,12 @@ press +
 press +
 press +
 press +
+press +
+press +
+press +
+press +
+press +
+press +
 wait 0.3
 note top
 press -
@@ -1524,15 +1533,15 @@ quit
 """)
     n = r.notes
     check(n["list"]["backlight"] == 120 and n["start"]["backlight"] == 120, "brightness: untouched at first")
-    check(n["up1"]["backlight"] == 100, "brightness: + one level up from the nearest (120 -> 100): %d"
+    check(n["up1"]["backlight"] == 106, "brightness: + one level up from the nearest (level 10 -> 11 of 20): %d"
           % n["up1"]["backlight"])
     check(n["top"]["backlight"] == 0, "brightness: + stops at the brightest: %d" % n["top"]["backlight"])
-    check(n["down1"]["backlight"] == 25, "brightness: - one level: %d" % n["down1"]["backlight"])
-    check(n["menu_dimmer"]["backlight"] == 75, "brightness: the menu line, two down: %d"
+    check(n["down1"]["backlight"] == 11, "brightness: - one level (19/20): %d" % n["down1"]["backlight"])
+    check(n["menu_dimmer"]["backlight"] == 35, "brightness: the menu line, two down (17/20): %d"
           % n["menu_dimmer"]["backlight"])
     check(int(r.report["backlight_end"]) == 120, "brightness: the calculator's own back when gpSP closes")
     words = read_words(r.save("gpsp.cfg.tns"))
-    check(words[63] == 7, "brightness: level 7 saved: %d" % words[63])
+    check(words[63] == 0x20000000 | 17, "brightness: level 17 of 20 saved, marked: %x" % words[63])
 
     again = Run("brightness2", reuse=r).run("""
 backlight 160
@@ -1544,7 +1553,7 @@ press Q
 wait 1
 quit
 """)
-    check(again.notes["list"]["backlight"] == 75, "brightness: level 7 from the start next time: %d"
+    check(again.notes["list"]["backlight"] == 35, "brightness: level 17 from the start next time: %d"
           % again.notes["list"]["backlight"])
     check(int(again.report["backlight_end"]) == 160, "brightness: and the calculator's own back at the end")
 
@@ -1564,8 +1573,8 @@ quit
     check(int(keep.report["backlight_writes"]) == 0, "brightness: never touched unless asked")
 
     # An older CX: its backlight is the LCD contrast (0x900F0020), higher
-    # brighter, 0x11a to 0x1ce over the ten levels; the OS's normal 0x174 is
-    # nearest level 6.
+    # brighter, 0x11a to 0x1ce over the twenty levels; the OS's normal 0x174 is
+    # nearest level 11.
     cx = Run("brightness_cx").run("""
 wait 1
 note list
@@ -1575,6 +1584,12 @@ note start
 press +
 wait 0.3
 note up1
+press +
+press +
+press +
+press +
+press +
+press +
 press +
 press +
 press +
@@ -1599,13 +1614,85 @@ quit
 """, options=["--model", "cx"])
     n = cx.notes
     check(n["start"]["backlight"] == 0x174, "CX brightness: untouched at first: %x" % n["start"]["backlight"])
-    check(n["up1"]["backlight"] == 0x11A + 6 * 20, "CX brightness: + one level up from the nearest (6 -> 7): %x"
+    check(n["up1"]["backlight"] == 0x11A + 104, "CX brightness: + one level up from the nearest (11 -> 12): %x"
           % n["up1"]["backlight"])
     check(n["top"]["backlight"] == 0x1CE, "CX brightness: + stops at the brightest: %x" % n["top"]["backlight"])
-    check(n["down1"]["backlight"] == 0x11A + 8 * 20, "CX brightness: - one level: %x" % n["down1"]["backlight"])
-    check(n["menu_dimmer"]["backlight"] == 0x11A + 6 * 20, "CX brightness: the menu line, two down: %x"
+    check(n["down1"]["backlight"] == 0x11A + 170, "CX brightness: - one level (19): %x" % n["down1"]["backlight"])
+    check(n["menu_dimmer"]["backlight"] == 0x11A + 151, "CX brightness: the menu line, two down (17): %x"
           % n["menu_dimmer"]["backlight"])
     check(int(cx.report["backlight_end"]) == 0x174, "CX brightness: the calculator's own back when gpSP closes")
+
+
+def test_brightness_20_steps():
+    """Brightness in 20 steps: both ends, one hotkey press a step, and a setting an older build saved (1-10)
+    comes out at the same brightness (2, 4 ... 20), in the program's settings and in gpsp.cfg."""
+    # The register: 0 brightest (20/20), 225 darkest (1/20), evenly spaced in between.
+    ups = "wait 0.2\npress +\n" * 19
+    r = Run("bright20").run("""
+backlight 225
+wait 1
+press enter
+wait 2
+note start
+""" + "wait 0.2\npress -\n" * 3 + """note dimmest
+""" + ups + """note top
+press +
+wait 0.2
+note over
+press -
+wait 0.2
+note one_down
+press menu
+wait 0.3
+""" + to_setting("brightness") + """note tile
+press esc
+press esc
+wait 1
+press Q
+wait 1
+quit
+""")
+    n = r.notes
+    check(n["start"]["backlight"] == 225, "20 steps: untouched at first")
+    check(n["dimmest"]["backlight"] == 225, "20 steps: the dimmest end (1/20) is 225: %d" % n["dimmest"]["backlight"])
+    check(n["top"]["backlight"] == 0, "20 steps: 19 presses from 1/20 reach the brightest, 0: %d" % n["top"]["backlight"])
+    check(n["over"]["backlight"] == 0, "20 steps: a press past 20/20 stays there")
+    check(n["one_down"]["backlight"] == 11, "20 steps: one press down is 19/20, 11: %d" % n["one_down"]["backlight"])
+    words = read_words(r.save("gpsp.cfg.tns"))
+    check(words[63] == 0x20000000 | 19, "20 steps: 19/20 saved with its mark: %x" % words[63])
+
+    # An older build's settings: word 63 holds 1-10 with no mark (a real file: 9 = 18/20).
+    for old, new in ((1, 2), (5, 10), (7, 14), (9, 18), (10, 20)):
+        cfg = owner_config()
+        cfg[63] = old
+        a = Run("bright20_old%d" % old, files={"gpsp_qol.cfg.tns": cfg}).run("""
+backlight 120
+wait 1
+note list
+press enter
+wait 1
+press Q
+wait 1
+quit
+""")
+        check(a.notes["list"]["backlight"] == (20 - new) * 225 // 19,
+              "migration: old %d/10 is %d/20 (gpsp_qol.cfg.tns): %d" % (old, new, a.notes["list"]["backlight"]))
+        check(read_words(a.save("gpsp.cfg.tns"))[63] == 0x20000000 | new,
+              "migration: old %d/10 is written back as %d/20 with the mark: %x"
+              % (old, new, read_words(a.save("gpsp.cfg.tns"))[63]))
+    # The old build's own "0": the calculator's own brightness, still.
+    cfg = owner_config()
+    cfg[63] = 0
+    a = Run("bright20_old0", files={"gpsp_qol.cfg.tns": cfg}).run("backlight 120\nwait 1\npress enter\nwait 1\npress Q\nwait 1\nquit\n")
+    check(int(a.report["backlight_writes"]) == 0, "migration: old System stays System")
+    # A new file's 20/20 and 3/20 are read as they are (the mark).
+    for lvl in (3, 20):
+        cfg = owner_config()
+        cfg[63] = 0x20000000 | lvl
+        a = Run("bright20_new%d" % lvl, files={"gpsp_qol.cfg.tns": cfg}).run(
+            "backlight 120\nwait 1\nnote list\npress enter\nwait 1\npress Q\nwait 1\nquit\n")
+        check(a.notes["list"]["backlight"] == (20 - lvl) * 225 // 19, "20 steps: a marked %d/20 is kept: %d"
+              % (lvl, a.notes["list"]["backlight"]))
 
 
 def test_states():
@@ -1747,14 +1834,14 @@ wait 1
     stored = open(program, "rb").read()[bare:bare + 328]
     check(stored == open(r.save("gpsp.cfg.tns"), "rb").read(),
           "new calculator: the program's settings are the copy's")
-    level = read_words(r.save("gpsp.cfg.tns"))[63]
+    level = read_words(r.save("gpsp.cfg.tns"))[63] & 31
     check(level != 0, "new calculator: brightness up saved (level %d)" % level)
 
     # The settings come from the program: without the copy, still there.
     os.remove(r.save("gpsp.cfg.tns"))
     again = Run("new_calculator2", reuse=r).run("wait 1\nquit\n")
-    # gpSP sets its brightness level at start: (10 - level) * 25 on the register.
-    check(int(again.report["backlight_end"]) == (10 - level) * 25,
+    # gpSP sets its brightness level at start: (20 - level) * 225 / 19 on the register.
+    check(int(again.report["backlight_end"]) == (20 - level) * 225 // 19,
           "new calculator: settings read from the program file (backlight %s, level %d)"
           % (again.report["backlight_end"], level))
 
@@ -1832,6 +1919,7 @@ wait 1
         with open(r.file(PROGRAM), "wb") as f:   # the new build, as sent
             f.write(bytes(range(256)) * 16)
         level = read_words(os.path.join(old_dir, "gpsp_qol.cfg.tns"))[63]
+        level = level & 31 if level & 0x20000000 else 2 * level   # (a file of ten steps: twice that of twenty)
         r.run(REAL_COSTS + """wait 1
 note list
 press enter
@@ -1852,8 +1940,8 @@ wait 1
         stored = open(r.file(PROGRAM), "rb").read()
         check(len(stored) == 4096 + 4096 + 16 and stored[4096:4096 + 328] == open(r.save("gpsp.cfg.tns"), "rb").read(),
               "%s: the settings went into the new program file" % old)
-        # gpSP sets its brightness level at start: (10 - level) * 25 on the register.
-        check(level != 0 and r.notes["list"]["backlight"] == (10 - level) * 25,
+        # The old file's level of ten is twice that of twenty; gpSP sets (20 - level) * 225 / 19 on the register.
+        check(level != 0 and r.notes["list"]["backlight"] == (20 - level) * 225 // 19,
               "%s: the brightness kept (level %d, backlight %d)" % (old, level, r.notes["list"]["backlight"]))
         check(r.notes["game"]["game"] == "Bravo.gba.tns", "%s: the list's first game is Bravo: %s"
               % (old, r.notes["game"]["game"]))
@@ -3969,6 +4057,7 @@ def test_confirm_delete():
         "press d\nwait 0.4\nshot asked\n" + "press esc\nwait 0.4\n" * 3 +
         "press Q\nwait 1\nquit\n")
     check(r17.shot("asked").ui == "dialog:0", "r17's settings: Confirm delete On (del asks): %s" % r17.shot("asked").ui)
+    old[63] = 0x20000000 | 8               # (its 4 of 10 is written back as 8 of 20, marked)
     check(read_words(r17.save("gpsp.cfg.tns")) == old, "r17's settings: written back unchanged, every value as it was")
 
 
@@ -6352,10 +6441,10 @@ def test_save17_game_save():
 
 
 def test_gui_ab():
-    """ui18 part 2: GBA A/B act as Enter/Esc across frontend screens, menus, Settings, dialogs, first-run hints,
-    speed test and loading cancel (both calc bindings and USB gamepad A/B), except raw capture on Keys (still
+    """ui18 part 2: GBA A/B act as Enter/Esc across frontend screens, menus, Settings, dialogs, first-run hints
+    and loading cancel (both calc bindings and USB gamepad A/B), except raw capture on Keys (still
     captures var; conflict prompt accepts del/var) and the in-game link cable wait screen (Esc-only)."""
-    # 1. Menus, Settings grid/pages, editing/cancel, dialogs, Keys capture + conflict prompt, speed test (calc + pad)
+    # 1. Menus, Settings grid/pages, editing/cancel, dialogs, Keys capture + conflict prompt (calc + pad)
     r = Run("gui_ab_menu").run("""wait 1
 press del
 wait 1.5
@@ -6936,7 +7025,7 @@ quit
 
 
 TESTS = [test_play, test_timer_speed, test_cx_timer_by_cpu, test_cx_timer_search, test_timer_clock_shared, test_r12_time_base, test_quit6_timer_wrap, test_counter_tells_truth, test_text_goes_away, test_bands_beside_picture, test_menu_in_fade, test_picture_lines, test_blend_gaps, test_menu, test_menu_slow_game, test_old_settings, test_legacy_renderer_setting, test_unscaled_chosen, test_settings_select_first,
-         test_brightness, test_states, test_number_keys, test_list_grid_edges, test_digit_keys_in_game, test_move_and_sort,
+         test_brightness, test_brightness_20_steps, test_states, test_number_keys, test_list_grid_edges, test_digit_keys_in_game, test_move_and_sort,
          test_hotkeys_in_menu_keys, test_folders, test_gbz, test_switch_game_os_paths, test_menu_load_and_exit, test_list_details_after_game, test_frameskip, test_auto_frameskip, test_auto_frameskip_levels,
          test_fps_counter_and_fast_forward, test_fast_forward_pace, test_fast_forward_max_speed, test_touchpad_in_fast_forward, test_fast_forward_even, test_lcd_gba_rate, test_fast_forward_follows_scene, test_pace_rule, test_frameskip_off_once, test_blended, test_loading_screen, test_zipped_game, test_zip_to_gbz, test_damaged_rom, test_damaged_gbz_page,
          test_slot_keys, test_save_manager, test_saves_place, test_saves_place_marks, test_confirm_delete,

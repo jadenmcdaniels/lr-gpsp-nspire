@@ -24,6 +24,9 @@
 #include <string.h>
 #include <time.h>
 
+/* (2026-12-04) the page's rest between its searches (5 s a round while it is open): a paired pad's call gets in */
+#define SEARCH_REST_S 5u
+
 /* ---- Saves in two places ---- */
 
 const char *const nspire_place_names[PLACES] = { "Calculator", "USB drive" };
@@ -279,10 +282,11 @@ void nspire_bluetooth_page(void)
   static const char *const keys_connecting[] = { "!enter", "Stop", "del", "Forget", NULL };
   static struct ui_list_page_view v;
   struct bt_device d[BT_MAX];
+  char picked_address[sizeof(d[0].address)] = "";
   int which[UI_PAGE_LINES];
   int picked = 0, n;
   u32 picked_at = nspire_ticks(), search_ended = nspire_ticks();
-  int search_on = 1;   /* (0: the player stopped the search: not started again until asked) */
+  int opening = 1;
   char last_shown[32] = "";
   const unsigned char *menu_keys = nspire_gui_own_keys;
 
@@ -291,36 +295,53 @@ void nspire_bluetooth_page(void)
   nspire_audio_pause();
   keys_wait_release();
   nspire_gui_own_keys = own_keys;
-  if (nspire_bt->on() && !nspire_bt->searching())
-    nspire_bt->search(1);   /* the page opened: look for what is around */
   for (;;)
   {
     gui_action_type a;
-    const char *status = nspire_bt->status ? nspire_bt->status() : NULL;
-    int w;
+    const char *status;
+    int w, k, link_active = 0;
 
-    /* r19-bt (a pad put in pairing mode after the page's one search had ended was never heard): the page searches on while it is open, as a phone does, a second after each search ends; not
-     * while something is being paired or connected (the radio's for it), nor after the player stopped it */
+    n = nspire_bt->devices(d, BT_MAX);
+    for (k = 0; k < n; k++)
     {
-      int k, busy = 0;
-      n = nspire_bt->on() ? nspire_bt->devices(d, BT_MAX) : 0;
-      for (k = 0; k < n; k++)
-        busy |= d[k].state == BT_PAIRING || d[k].state == BT_CONNECTING;
-      if (nspire_bt->searching() || busy)
-        search_ended = nspire_ticks();
-      else if (search_on && nspire_bt->on() && nspire_ticks() - search_ended > NSPIRE_TICK_HZ)
+      if (d[k].state == BT_CONNECTED || d[k].state == BT_PAIRING ||
+          (d[k].state == BT_CONNECTING && (!opening || !d[k].auto_reconnect)))
       {
-        nspire_bt->search(2);
-        search_ended = nspire_ticks();
+        link_active = 1;
+        break;
       }
     }
+    /* Opening the page can still find a new pad while remembered headphones
+     * reconnect in the background. A link the player chose gets the radio. */
+    if (nspire_bt->searching() || link_active)
+      search_ended = nspire_ticks();
+    else if (opening && nspire_bt->on())
+      nspire_bt->search(3);
+    else if (nspire_bt->on() && nspire_ticks() - search_ended > SEARCH_REST_S * NSPIRE_TICK_HZ)
+    {
+      nspire_bt->search(2);
+      search_ended = nspire_ticks();
+    }
+    opening = 0;
+    status = nspire_bt->status ? nspire_bt->status() : NULL;
 
     memset(&v, 0, sizeof(v));
     v.from = "Settings";
     v.title = "Bluetooth";
     v.name = "bluetooth";
-    n = nspire_bt->devices(d, BT_MAX);
     v.count = bt_lines(&v, which, d, n);
+    if (picked_address[0])
+    {
+      int i;
+      /* Signal changes and new pairings can move a device to another row. */
+      picked = v.tiles - 1;
+      for (i = v.tiles; i < v.count; i++)
+        if (which[i] >= 0 && !strcmp(d[which[i]].address, picked_address))
+        {
+          picked = i;
+          break;
+        }
+    }
     if (picked >= v.count)
       picked = v.count - 1;
     while (picked > 0 && v.lines[picked].heading)
@@ -370,8 +391,9 @@ void nspire_bluetooth_page(void)
         nspire_bt->set_on(!nspire_bt->on());
       else if (w == -2)
       {
-        search_on = !nspire_bt->searching();
-        nspire_bt->search(search_on);
+        /* (2026-12-04, later) enter on
+         * Search always searches (one running: its time starts over), never stops it (leaving the page does) */
+        nspire_bt->search(1);
       }
       else if (d[w].state == BT_FOUND)
         nspire_bt->pair(d[w].address);
@@ -394,6 +416,10 @@ void nspire_bluetooth_page(void)
       if (nspire_ask(&q, bt_forget_ground, &v) == 1)
         nspire_bt->forget(d[w].address);
     }
+    if (which[picked] >= 0)
+      memcpy(picked_address, d[which[picked]].address, sizeof(picked_address));
+    else
+      picked_address[0] = 0;
   }
   if (nspire_bt->searching())
     nspire_bt->search(0);
@@ -436,12 +462,12 @@ static const struct nspire_place_ops mock_places = { mock_ready, mock_exists, mo
 /* Bluetooth: two controllers (a DualSense, paired and connected; a Switch Pro Controller), earbuds,
  * an LE device heard by its address only, and one with a long name. */
 static struct bt_device mock_devices[] = {
-  { "DualSense Wireless Controller", "A0:5A:5D:11:22:33", BT_CONTROLLER, BT_CONNECTED, 4, 0, BT_WHAT_CONTROLLER, -50 },
-  { "Pro Controller", "98:B6:E9:44:55:66", BT_CONTROLLER, BT_FOUND, 3, 0, BT_WHAT_CONTROLLER, -60 },
-  { "Example Buds", "2C:BE:EB:77:88:99", BT_HEADPHONES, BT_FOUND, 1, 0, BT_WHAT_HEADPHONES, -80 },
-  { "", "44:16:22:5A:7B:01", BT_CONTROLLER, BT_FOUND, 4, 1, BT_WHAT_CONTROLLER, -52 },
-  { "Example TV Set Model 0001", "AA:BB:CC:00:00:05", BT_OTHER, BT_FOUND, 2, 0, BT_WHAT_TV, -66 },
-  { "Example Soundbar Remote Control 001", "AA:BB:CC:00:00:07", BT_OTHER, BT_FOUND, 2, 1, BT_WHAT_NONE, -71 },
+  { "DualSense Wireless Controller", "A0:5A:5D:11:22:33", BT_CONTROLLER, BT_CONNECTED, 4, 0, BT_WHAT_CONTROLLER, -50, 0 },
+  { "Pro Controller", "98:B6:E9:44:55:66", BT_CONTROLLER, BT_FOUND, 3, 0, BT_WHAT_CONTROLLER, -60, 0 },
+  { "Example Buds", "2C:BE:EB:77:88:99", BT_HEADPHONES, BT_FOUND, 1, 0, BT_WHAT_HEADPHONES, -80, 0 },
+  { "", "44:16:22:5A:7B:01", BT_CONTROLLER, BT_FOUND, 4, 1, BT_WHAT_CONTROLLER, -52, 0 },
+  { "Example TV Set Model 0001", "AA:BB:CC:00:00:05", BT_OTHER, BT_FOUND, 2, 0, BT_WHAT_TV, -66, 0 },
+  { "Example Soundbar Remote Control 001", "AA:BB:CC:00:00:07", BT_OTHER, BT_FOUND, 2, 1, BT_WHAT_NONE, -71, 0 },
 };
 static int mock_bt_on = 1, mock_bt_searching;
 static char mock_bt_said[64];

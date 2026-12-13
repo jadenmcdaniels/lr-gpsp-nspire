@@ -10,8 +10,11 @@
 #include "nspire_arbiter.h"
 #include "nspire_padlog.h"
 #include "nspire_bt_glue.h"
+#include "nspire_usbquiet.h"
 /* (r19-usb, nspire_exit.c; weak: the unit tests' builds have no exit) */
 const char *nspire_exit_trail_last_run(void) __attribute__((weak));
+/* (r19-usb, nspire_usbpad_glue.c; weak: none without the pad driver) */
+const char *nspire_usbpad_receiver_words(int plain) __attribute__((weak));
 #include "nspire_padstatus.h"
 #include "nspire_audio.h"
 
@@ -113,6 +116,8 @@ static void drop_one(void)
   lost++;
 }
 
+static u32 pushed;   /* (2026-12-04) every entry ever: nspire_padlog_pushed */
+
 static struct entry *push(enum padlog_kind kind)
 {
   struct entry *e;
@@ -126,6 +131,7 @@ static struct entry *push(enum padlog_kind kind)
   e = &ring[head];
   head = (head + 1) % PADLOG_RING;
   count++;
+  pushed++;
   memset(e, 0, sizeof(*e));
   e->t = nspire_ticks();
   e->kind = (u8)kind;
@@ -168,6 +174,25 @@ void nspire_padlog_add6(enum padlog_kind kind, int a, int b, int c, const uint32
 unsigned nspire_padlog_kept(void)
 {
   return kept;
+}
+
+static void entry_text(const struct entry *e, char *line, unsigned size);
+
+/* (2026-12-04, later) The entries as lines for another log that is written as the run goes (the Bluetooth live log,
+ * nspire_bt_glue.c live_write: the one file a run that stops leaves behind; a stop on Dec 4 left a pad
+ * log 226 s old, and nothing of what the dock did after it). pushed: every entry so far. line_back: the entry
+ * `back` from the newest as its line, 0 when the ring no longer has that many. */
+uint32_t nspire_padlog_pushed(void)
+{
+  return pushed;
+}
+
+int nspire_padlog_line_back(unsigned back, char *line, unsigned size)
+{
+  if (back >= count || !size)
+    return 0;
+  entry_text(AT(count - 1 - back), line, size);
+  return 1;
 }
 
 /* ---- R11w: the milestones (nspire_padlog.h) ---- */
@@ -324,6 +349,20 @@ static u32 port_key(int kind, int plugged, const uint32_t *w)
          (u32)(s.running != 0) << 10;
 }
 
+/* (r19-usb-quit) Something on the port at a sample in this run (either end
+ * of a cable, an adapter), or a device of gpSP's other drivers in use at a
+ * poll (the Bluetooth dongle, a drive, the sound adapter: weak, absent in
+ * some builds): nspire_usbpad_port_used */
+static int port_seen;
+int nspire_bt_usb_active(void) __attribute__((weak));
+int nspire_usbms_active(void) __attribute__((weak));
+int nspire_usbaudio_active(void) __attribute__((weak));
+
+int nspire_padlog_port_seen(void)
+{
+  return port_seen;
+}
+
 void nspire_padlog_poll(void)
 {
   uint32_t w[NSPIRE_USB_RAW];
@@ -331,6 +370,9 @@ void nspire_padlog_poll(void)
   int kind, plugged, nothing, link, on;
 
   start();
+  if (!port_seen && ((nspire_bt_usb_active && nspire_bt_usb_active()) || (nspire_usbms_active && nspire_usbms_active()) ||
+                     (nspire_usbaudio_active && nspire_usbaudio_active())))
+    port_seen = 1;
   if (nspire_audio_declined)
   {
     uint32_t ids = 0;
@@ -434,7 +476,10 @@ void nspire_padlog_poll(void)
       e->b = (u8)(plugged + 1);
       memcpy(e->w, w, sizeof(w));
       if (!nothing)
+      {
         mark(e);
+        port_seen = 1;
+      }
     }
   }
   last_sig = sig;
@@ -452,8 +497,16 @@ uint32_t nspire_padlog_wires_gone(void)
   return wires_gone;
 }
 
+static uint32_t try_ends;   /* (r19-quiet) the tries ended so far: the storage rule's "a try in flight" */
+
+uint32_t nspire_padlog_try_ends(void)
+{
+  return try_ends;
+}
+
 void nspire_padlog_try_end(enum padlog_try why)
 {
+  try_ends++;
   nspire_padlog_add(PL_TRY_END, why, 0, 0, 0, 0, 0);
   if (why != PL_TRY_PAD && why != PL_TRY_NOT_PAD)   /* (R11u: nothing failed there) */
     keep_try();
@@ -492,7 +545,8 @@ static const char *try_name(int why)
                                    "the driver gave up on it (power, unsupported, failed)",
                                    "the device is not a controller (left alone; nothing failed)",
                                    "the adapter's power came up after it was held down (what drew it down was taken "
-                                   "off, or the port recovered): nothing on it had worked" };
+                                   "off, or the port recovered): nothing on it had worked",
+                                   "a receiver waiting for its controller (left alone; nothing failed)" };
   return (unsigned)why < sizeof(n) / sizeof(n[0]) ? n[why] : "?";
 }
 
@@ -583,7 +637,8 @@ static void entry_text(const struct entry *e, char *line, unsigned size)
              (unsigned long)(e->w[0] >> 16), (unsigned long)(e->w[0] & 0xFFFF), e->b ? "interface" : "device",
              (unsigned long)(e->w[1] >> 16 & 0xFF), (unsigned long)(e->w[1] >> 8 & 0xFF), (unsigned long)(e->w[1] & 0xFF),
              score > 0 ? "taken" : score == 0 ? "not a controller the driver knows" :
-             score == -2 ? "refused: a TI calculator" : "refused", score, port);
+             score == -2 ? "refused: a TI calculator" :
+             score == -7 ? "a receiver waiting for its controller (left alone)" : "refused", score, port);
     break;
   }
   case PL_EVENT:
@@ -638,6 +693,12 @@ static void entry_text(const struct entry *e, char *line, unsigned size)
       snprintf(p, left, "pad glue: the OS holds what is plugged in suspended (nobody used it: USBCMD %08lx PORTSC "
                "%08lx); the port's power restart starts it over with gpSP's drivers", (unsigned long)e->w[1],
                (unsigned long)e->w[2]);
+    else if (e->a == 10)
+      snprintf(p, left, "pad glue: the port was suspended under %s (USBCMD %08lx PORTSC %08lx): %s (%lu so far)%s",
+               e->b ? "the device the OS enabled, nothing offered" : "the device the OS held at gpSP's start",
+               (unsigned long)e->w[1], (unsigned long)e->w[2],
+               e->c == 1 ? "resumed" : e->c == 2 ? "resume asked, the suspend bit STAYED" : "not resumed (not now)",
+               (unsigned long)e->w[0], e->b ? "; the OS's next try, or the power restart, finds it awake" : "");
     else if (e->a)
       snprintf(p, left, "pad glue: the OS's host controller STOPPED %lu ms after the OS offered this device and no pad "
                "came of it (USBCMD %08lx PORTSC %08lx): the port is free again, the come-up gives the OS its time",
@@ -714,7 +775,8 @@ static void entry_text(const struct entry *e, char *line, unsigned size)
              e->a, e->b, (unsigned long)e->w[0], (unsigned long)e->w[1]);
     break;
   case PL_TOAST:
-    snprintf(p, left, "toast: \"%s\"", PADSTATUS_TOAST_TEXT);
+    snprintf(p, left, "toast: \"%s\"", e->a == 2 ? PADSTATUS_HUBPOWER_TOAST :
+             e->w[0] == PV_DOCK_POWER_OFF ? PADSTATUS_DOCK_OFF_TOAST : PADSTATUS_TOAST_TEXT);
     break;
   case PL_ATTACH_OS:
     snprintf(p, left, "pad glue: %lu forced OS ticks, %lu OS sleeps in all", (unsigned long)e->w[0],
@@ -837,9 +899,13 @@ static void entry_text(const struct entry *e, char *line, unsigned size)
     else if (e->a == PL_HUB_LEFT)
       snprintf(p, left, "hub: a device left the hub (the driver's detach #%lu): what was said of it is forgotten",
                (unsigned long)e->w[0]);
+    else if (e->a == PL_HUB_QUICK)
+      snprintf(p, left, "hub: %04lx:%04lx gone %lu ms after its attach (%lu such in this run): pulled by hand, or the "
+               "hub's power fell under what it draws (a controller that charges from the port)",
+               (unsigned long)(e->w[0] >> 16), (unsigned long)(e->w[0] & 0xFFFF), (unsigned long)e->w[1],
+               (unsigned long)e->w[2]);
     else if (e->a == PL_HUB_BLIP && e->b == PL_HUBP_FELL)
-      snprintf(p, left, "hub: the port's power FELL under the hub (OTGCSR %08lx OTGISR %08lx): a hub on the "
-               "calculator's power browns out when a device on it draws too much (a plug-in)",
+      snprintf(p, left, "hub: the port's power FELL under the hub (OTGCSR %08lx OTGISR %08lx)",
                (unsigned long)e->w[0], (unsigned long)e->w[1]);
     else if (e->a == PL_HUB_BLIP && e->b == PL_HUBP_BACK)
       snprintf(p, left, "hub: the port's power is back (seen off for %lu ms between two looks: not its length); the OS "
@@ -881,6 +947,88 @@ static void entry_text(const struct entry *e, char *line, unsigned size)
       else
         snprintf(p, left, "hub: DEAD (%s), no recovery made (%lu so far; restart's answer %ld): take the hub out and "
                  "put it back", why, (unsigned long)e->w[0], (long)(int32_t)e->w[1]);
+    }
+    else if (e->a == PL_HUB_BUDGET)
+    {
+      /* (r19-usb) the power on the hub (nspire_padlog.h, PL_HUBW_*) */
+      static const char *const sw[] = { "all ports together (ganged)", "each port on its own", "none", "none" };
+      static const char *const oc[] = { "the hub as a whole", "each port", "none", "none" };
+      unsigned ch = e->w[2] & 0xFFFF;
+
+      if (e->b == PL_HUBW_HUB && (e->w[3] >> 9 & 1))
+        snprintf(p, left, "hub power: %04lx:%04lx says it is %s as the OS reads it, but it left the port by itself "
+                 "earlier in this run: counted as having NO POWER OF ITS OWN; the OS lets each port give %lu mA; "
+                 "power switching: %s, over-current reported for %s; %lu ports",
+                 (unsigned long)(e->w[0] >> 16), (unsigned long)(e->w[0] & 0xFFFF),
+                 e->w[3] >> 8 & 1 ? "self-powered" : "bus-powered", (unsigned long)(e->w[3] >> 16),
+                 e->w[2] >> 31 ? sw[ch & 3] : "not known", e->w[2] >> 31 ? oc[ch >> 3 & 3] : "not known",
+                 (unsigned long)(e->w[3] & 0xFF));
+      else if (e->b == PL_HUBW_HUB && (e->w[3] >> 8 & 1))
+        snprintf(p, left, "hub power: %04lx:%04lx is self-powered as the OS reads it (its configuration's word, and "
+                 "GET_STATUS's when that says bus-powered too: the OS's own ask) and lets each port give %lu mA; its "
+                 "configuration: %s; power switching: %s, over-current reported for %s%s; %lu ports",
+                 (unsigned long)(e->w[0] >> 16), (unsigned long)(e->w[0] & 0xFFFF), (unsigned long)(e->w[3] >> 16),
+                 e->w[1] >> 31 ? "read" : "not read", e->w[2] >> 31 ? sw[ch & 3] : "not known",
+                 e->w[2] >> 31 ? oc[ch >> 3 & 3] : "not known", e->w[2] >> 31 ? "" : " (the hub descriptor not read)",
+                 (unsigned long)(e->w[3] & 0xFF));
+      else if (e->b == PL_HUBW_HUB)
+        snprintf(p, left, "hub power: %04lx:%04lx has NO POWER OF ITS OWN as the OS reads it (its configuration's word, "
+                 "and GET_STATUS's when that says self-powered too: the OS's own ask) and lets each port give %lu mA "
+                 "(a configuration that declares more is refused); its configuration: bmAttributes %02lx, %lu mA; "
+                 "power switching: %s, over-current reported for %s (wHubCharacteristics %04x), its controller %lu mA; "
+                 "%lu ports", (unsigned long)(e->w[0] >> 16), (unsigned long)(e->w[0] & 0xFFFF),
+                 (unsigned long)(e->w[3] >> 16), (unsigned long)(e->w[1] >> 16 & 0xFF), (unsigned long)(e->w[1] & 0xFFFF),
+                 e->w[2] >> 31 ? sw[ch & 3] : "not known", e->w[2] >> 31 ? oc[ch >> 3 & 3] : "not known", ch,
+                 (unsigned long)(e->w[2] >> 16 & 0xFF), (unsigned long)(e->w[3] & 0xFF));
+      else if (e->b == PL_HUBW_UNKNOWN)
+        snprintf(p, left, "hub power: not readable on this OS (the OS's own record of a hub's power is known on the CX "
+                 "II's OS 6.4.0.74): nothing is said of this hub's current");
+      else if (e->b == PL_HUBW_OVER)
+        snprintf(p, left, "hub power: MORE ASKED THAN THIS HUB CAN PASS ON: %lu mA declared, the hub's own %lu mA and "
+                 "%lu device(s)%s%s (the USB rules' figures for a hub with no power of its own: 100 mA a port, 500 mA "
+                 "in all; what the calculator's port itself gives is not known); a warning only",
+                 (unsigned long)e->w[0], (unsigned long)e->w[1], (unsigned long)e->w[2],
+                 e->c & 1 ? "; a device declares more than a port's 100 mA" : "",
+                 e->c & 2 ? "; the sum is above 500 mA" : "");
+      else if (e->b == PL_HUBW_LOST)
+        snprintf(p, left, "hub power: %04lx:%04lx left the port by itself (%lu so far: not the adapter out, not a "
+                 "restart of gpSP's, or its cable pulled out of the adapter: the same to gpSP)",
+                 (unsigned long)(e->w[0] >> 16), (unsigned long)(e->w[0] & 0xFFFF), (unsigned long)e->w[1]);
+      else if (e->b == PL_HUBW_WAITING || e->b == PL_HUBW_DROPPED)
+      {
+        unsigned st = e->w[2] & 0xFFFF, dd = e->w[1] >> 8 & 0xFF, cf = e->w[1] >> 16 & 0xFF;
+        char id[48];
+
+        if (dd == 18)
+          snprintf(id, sizeof(id), "whole (%04lx:%04lx)", (unsigned long)(e->w[0] >> 16), (unsigned long)(e->w[0] & 0xFFFF));
+        else
+          snprintf(id, sizeof(id), "%s", dd == 8 ? "its first 8 bytes only" : "not read");
+        snprintf(p, left, "hub: port %d: %s %lu ms after it was made: its address %lu, its device descriptor %s, its "
+                 "configuration %s; the port gives %lu mA; port status %04x (%s%s%s%s%s%s)%s", e->c,
+                 e->b == PL_HUBW_WAITING ? "a device the OS made and has NOT OFFERED to the drivers" :
+                 "the OS DROPPED the device it made, without offering it to any driver", (unsigned long)(e->w[3] >> 16),
+                 (unsigned long)(e->w[1] & 0xFF), id, cf == 2 ? "read" : cf == 1 ? "being read" : "not read",
+                 (unsigned long)(e->w[3] & 0xFFFF), st, st & 1 ? "connected" : "not connected",
+                 st & 2 ? ", enabled" : ", not enabled", st & 4 ? ", SUSPENDED" : "", st & 8 ? ", OVER-CURRENT" : "",
+                 st & 0x200 ? ", low speed" : st & 0x400 ? ", high speed" : ", full speed",
+                 st & 0x100 ? "" : ", not powered",
+                 e->b == PL_HUBW_DROPPED ? ": its set-up failed (the OS disables the port then, until it is pulled); "
+                 "not a refusal for current, which comes after the drivers' offer" : "");
+        if (e->b == PL_HUBW_WAITING && (e->w[2] >> 16))
+          snprintf(p + strlen(p), left > strlen(p) ? left - strlen(p) : 1, "; it declares %lu mA",
+                   (unsigned long)(e->w[2] >> 16));
+      }
+      else if (e->b == PL_HUBW_DEV)
+        snprintf(p, left, "hub power: port %d: %04lx:%04lx declares %lu mA (bmAttributes %02lx%s); the port gives %lu "
+                 "mA; its configuration %s", e->c, (unsigned long)(e->w[0] >> 16), (unsigned long)(e->w[0] & 0xFFFF),
+                 (unsigned long)(e->w[1] & 0xFFFF), (unsigned long)(e->w[2] & 0xFF),
+                 (e->w[2] >> 16 & 0xFF) == 9 ? ", a hub: what is on it is not counted" : "",
+                 (unsigned long)(e->w[1] >> 16),
+                 e->w[2] >> 8 & 1 ? "set by the OS" : "not set (refused by the OS, or not yet)");
+      else
+        snprintf(p, left, "hub power: within what the hub can pass on again (%s; %lu mA declared now)",
+                 e->c == 1 ? "a device left" : e->c == 2 ? "the OS reads the hub as self-powered" : "the hub left",
+                 (unsigned long)e->w[0]);
     }
     else if (e->a == PL_HUB_POOL)
       snprintf(p, left, "driver: TI's stale \"being aborted\" mark taken off %lu free transfer block(s) of the OS "
@@ -975,6 +1123,36 @@ static void entry_text(const struct entry *e, char *line, unsigned size)
       snprintf(p, left, "exit: %u", (unsigned)e->a);
     }
     break;
+  case PL_ATTACH_STEP:
+  {
+    static const char *const st[] = { "none", "descriptors read", "claimed", "the OUT pipe and the control form",
+                                       "the class started", "the IN pipe opened", "live" };
+    snprintf(p, left, "attach: %04lx:%04lx step \"%s\" seen at +%lu ms (OS sleeps +%lu)", (unsigned long)(e->w[0] >> 16),
+             (unsigned long)(e->w[0] & 0xFFFF), e->a < sizeof(st) / sizeof(st[0]) ? st[e->a] : "?", (unsigned long)e->w[1],
+             (unsigned long)e->w[2]);
+    break;
+  }
+  case PL_SILENT_COUNTS:
+    snprintf(p, left, "pad: the driver's counts then: IN completions with data %lu, IN errors %lu; OUT sent %lu, done %lu, "
+             "errors %lu; pipe opens timed out %lu, opened at the second try %lu", (unsigned long)e->w[0],
+             (unsigned long)e->w[1], (unsigned long)e->w[2], (unsigned long)e->w[3], (unsigned long)e->w[4],
+             (unsigned long)(e->w[5] >> 16), (unsigned long)(e->w[5] & 0xFFFF));
+    break;
+  case PL_RECEIVER:
+    if (e->a == 1)
+    {
+      char on[24] = "";
+      if (e->w[1])
+        snprintf(on, sizeof(on), " on the hub's port %lu", (unsigned long)e->w[1]);
+      snprintf(p, left, "receiver: %04lx:%04lx%s is a receiver with no controller linked (%s): never claimed; its "
+               "controller switched on, it comes back as the controller by itself", (unsigned long)(e->w[0] >> 16),
+               (unsigned long)(e->w[0] & 0xFFFF), on,
+               nspire_usbpad_receiver_words ? nspire_usbpad_receiver_words(2) : "?");
+    }
+    else
+      snprintf(p, left, "receiver: its controller came as %04lx:%04lx, %lu ms after the receiver was seen",
+               (unsigned long)(e->w[0] >> 16), (unsigned long)(e->w[0] & 0xFFFF), (unsigned long)e->w[1]);
+    break;
   case PL_POWER:
     if (e->a == 1)
       snprintf(p, left, "port: the adapter's power was turned on and stays off (%lu ms; OTGCSR or OTGSC %08lx: asked "
@@ -995,6 +1173,27 @@ static void entry_text(const struct entry *e, char *line, unsigned size)
       snprintf(p, left, "pad: the first report of %04lx:%04lx (slot %lu)", (unsigned long)(e->w[0] >> 16),
                (unsigned long)(e->w[0] & 0xFFFF), (unsigned long)e->w[1]);
     break;
+  case PL_LATENCY:
+  {
+#define MS01(v) (unsigned long)((v) / 10), (unsigned long)((v) % 10)
+    unsigned long n = e->w[0], secs = e->c > 0 ? (unsigned long)e->c : 1;
+    if (!e->w[3])
+    {
+      snprintf(p, left, "latency P%d (%s): %lu reports/s, every %lu.%lu ms (longest gap %lu.%lu); gpSP looks every "
+               "%lu.%lu ms (longest %lu.%lu); no presses in %lu s", e->b + 1, e->a == 2 ? "Bluetooth" : "USB",
+               (e->w[1] >> 16) ? 10000ul / (e->w[1] >> 16) : n / secs, MS01(e->w[1] >> 16), MS01(e->w[1] & 0xFFFF),
+               MS01(e->w[2] >> 16), MS01(e->w[2] & 0xFFFF), secs);
+      break;
+    }
+    snprintf(p, left, "latency P%d (%s): %lu reports/s, every %lu.%lu ms (longest gap %lu.%lu); gpSP looks every "
+             "%lu.%lu ms (longest %lu.%lu); %lu presses: the game had each %lu.%lu ms after gpSP (longest %lu.%lu);"
+             " a press to the game ~%lu.%lu ms (%lu.%lu for the slowest tenth)", e->b + 1, e->a == 2 ? "Bluetooth" : "USB",
+             (e->w[1] >> 16) ? 10000ul / (e->w[1] >> 16) : n / secs, MS01(e->w[1] >> 16), MS01(e->w[1] & 0xFFFF),
+             MS01(e->w[2] >> 16), MS01(e->w[2] & 0xFFFF), (unsigned long)e->w[3], MS01(e->w[4] >> 16), MS01(e->w[4] & 0xFFFF), MS01(e->w[5] >> 16),
+             MS01(e->w[5] & 0xFFFF));
+#undef MS01
+    break;
+  }
   default:
     snprintf(p, left, "? %u", (unsigned)e->kind);
   }
@@ -1228,15 +1427,33 @@ static void write_file(const char *why)
 }
 
 
+/* (r19-quiet) something to write that the next write point would write */
+int nspire_padlog_unwritten(void)
+{
+  return interesting && !exited && attempts < PADLOG_WRITES_MAX && (try_due || (asked && news) || (failing && news));
+}
+
 void nspire_padlog_write_point(void)
 {
   if (!interesting || exited || attempts >= PADLOG_WRITES_MAX || !nspire_link_quiet_for_writes())
     return;
+  /* (r19-quiet) nor while the OS's USB stack sets a device up (nspire_usbquiet.h): what is due stays due (the
+   * ring's lines in memory), written at the first write point once the tree is quiet */
+  if (!nspire_usb_quiet_for_writes())
+  {
+    if (nspire_padlog_unwritten())
+      nspire_usb_quiet_held(QW_PADLOG);
+    return;
+  }
   /* R11t: a file write stalls the USB callbacks 100-290 ms (the music
    * player's log) and a playing sound adapter has ~48 ms queued: while one
    * plays, the lines stay in the ring; only a try that ends in a failure is
    * written. The rest is written once the adapter is gone, or at exit. */
-  if (nspire_usbaudio_active() && !(try_due && last_try != PL_TRY_PAD && last_try != PL_TRY_NOT_PAD))
+  /* (2026-12-03) Only while the game's sound plays through it (nspire_usbaudio_audible: not in the menus, paused
+   * or muted), and a write asked for (a device on the hub that dropped before any offer, the hub's power) goes
+   * ahead even then: a controller that "just didn't connect" on the dock with the sound adapter left nothing */
+  if (nspire_usbaudio_audible() && !(try_due && last_try != PL_TRY_PAD && last_try != PL_TRY_NOT_PAD) &&
+      !(asked && news))
     return;   /* (R11u: a device that is not a controller is not a failure either) */
   if (try_due && (!attempts || ms_since(written_at) >= PADLOG_TRY_GAP_MS))
   {

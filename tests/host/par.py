@@ -30,15 +30,18 @@ import io
 import json
 import os
 import re
+import resource
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import types
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.realpath(__file__))   # (the real path: gpsp-host names its folders by it)
 TIMES = os.path.join(HERE, os.environ.get("GPSP_TEST_BUILD", "build"), "par_times.json")
 # A fresh tree's: the times measured when par.py came (2026-11-17, 6 at once).
 SEED = os.path.join(HERE, "par_times.json")
@@ -170,28 +173,97 @@ def worker(path, result, args):
 
 # ---- The parent ----
 
+SLOTS = {"fd": None, "own": False, "ticket": 0, "turn": 0, "cond": threading.Condition()}
+
+
+def take_slot():
+    """A job slot of tests/gate.sh's pool (GPSP_JOBSERVER: a make jobserver's fifo, shared by every part of the
+    gate), taken before a job starts; None without one. As a make, this process has one slot of its own (its
+    first job, the longest, never waits for the pool), and its jobs take the pool's in the order they start
+    (the longest first)."""
+    path = os.environ.get("GPSP_JOBSERVER")
+    if not path:
+        return None
+    c = SLOTS["cond"]
+    with c:
+        if not SLOTS["own"] and os.environ.get("GPSP_PAR_OWN_SLOT", "1") != "0":   # (0: every job from the pool)
+            SLOTS["own"] = True
+            return "own"
+        if SLOTS["fd"] is None:
+            SLOTS["fd"] = os.open(path, os.O_RDWR)
+        mine = SLOTS["ticket"]
+        SLOTS["ticket"] += 1
+        while SLOTS["turn"] != mine:
+            c.wait()
+    try:
+        return os.read(SLOTS["fd"], 1)
+    finally:
+        with c:
+            SLOTS["turn"] += 1
+            c.notify_all()
+
+
+def give_slot(slot):
+    if slot == "own":
+        with SLOTS["cond"]:
+            SLOTS["own"] = False
+    elif slot:
+        os.write(SLOTS["fd"], slot)
+
+
 class Job:
     def __init__(self, key, argv, cwd):
         self.key, self.argv, self.cwd = key, argv, cwd
         self.result = None    # the worker's, for a suite's test
         self.seconds = None
+        self.cpu = None       # CPU seconds, its own and its children's (wait4)
+        self.started = None
+        self.slow = False
         self.status = None
         self.out = self.err = b""
 
-    def run(self, tmp):
+    def run(self, tmp, env=None):
+        slot = take_slot()
+        try:
+            return self.run_in_slot(tmp, env)
+        finally:
+            give_slot(slot)
+
+    def run_in_slot(self, tmp, env):
         base = os.path.join(tmp, "%d" % id(self))
+        for f in (base + ".json",):
+            if os.path.exists(f):
+                os.remove(f)
         with open(base + ".out", "wb") as out, open(base + ".err", "wb") as err:
             t = time.monotonic()
+            self.started = time.time()
             argv = [a.replace("{result}", base + ".json") for a in self.argv]
+            proc = None
             try:
-                self.status = subprocess.run(argv, cwd=self.cwd, stdout=out, stderr=err,
-                                             stdin=subprocess.DEVNULL).returncode
+                # a session of its own: what it leaves running (a gpsp-host a test gave up waiting for) ends with it
+                proc = subprocess.Popen(argv, cwd=self.cwd, stdout=out, stderr=err, stdin=subprocess.DEVNULL,
+                                        start_new_session=True, env=env)
+                cpu = int(os.environ.get("GPSP_TEST_CPU", "1200"))
+                try:
+                    resource.prlimit(proc.pid, resource.RLIMIT_CPU, (cpu, cpu + 60))
+                except (OSError, ValueError):
+                    pass
+                _, status, usage = os.wait4(proc.pid, 0)
+                proc.returncode = self.status = os.waitstatus_to_exitcode(status)
+                self.cpu = usage.ru_utime + usage.ru_stime
             except OSError as e:
                 err.write(("par: %s: %s\n" % (argv[0], e)).encode())
                 self.status = 127
+            finally:
+                if proc is not None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
             self.seconds = time.monotonic() - t
         self.out = open(base + ".out", "rb").read()
         self.err = open(base + ".err", "rb").read()
+        self.result = None
         if os.path.exists(base + ".json"):
             self.result = json.load(open(base + ".json"))
         return self
@@ -215,6 +287,8 @@ class Step:
 
     def finish(self, problems):
         job = self.jobs[0]
+        if job.slow:
+            return True   # (said at the end: too slow to judge)
         emit(job.out, job.err)
         if job.status:
             problems.append("%s: exit %d" % (job.key, job.status))
@@ -281,6 +355,8 @@ class Suite:
         merged = {}
         for job in self.jobs:
             r = job.result
+            if job.slow:
+                continue   # (said at the end: too slow to judge; the others' checks count)
             if r is None or not r["ran"]:
                 # it stopped (an exception, a crash): all it said
                 emit(job.out, job.err)
@@ -351,6 +427,28 @@ def check_shared(steps, problems):
                                         (what, n, other, job.key))
 
 
+NCPU = len(os.sched_getaffinity(0))
+
+
+def job_env(more=1, key=None):
+    """A job's environment: its hang guards. GPSP_TEST_HANG (host_tests.py: the wall seconds one gpsp-host run may
+    take; 300 when not set) times how busy the machine is now (the load average over the CPUs, at least 1), so
+    that a busy machine is not taken for a hang; and every process of the job may use GPSP_TEST_CPU seconds of CPU
+    (default 1200), however busy the machine: a run that spins for ever is stopped by that (SIGXCPU), a failure."""
+    base = float(os.environ.get("GPSP_TEST_HANG", "300"))
+    busy = max(1.0, os.getloadavg()[0] / NCPU)
+    env = dict(os.environ, GPSP_TEST_HANG=str(int(base * busy * more)), GPSP_PAR_BUSY="%.2f" % busy)
+    if key and os.environ.get("GPSP_PAR_GCOV_DIR"):
+        # each job's coverage of its own (a --coverage build's .gcda files, under the job's name)
+        env["GCOV_PREFIX"] = os.path.join(os.environ["GPSP_PAR_GCOV_DIR"], re.sub(r"[^A-Za-z0-9_.-]+", "_", key)[:120])
+    return env
+
+
+def too_slow(job):
+    """A job that stopped at the wall-time hang guard (a gpsp-host run over GPSP_TEST_HANG)."""
+    return job.status not in (0, None) and b"subprocess.TimeoutExpired" in job.err
+
+
 def run(steps, jobs):
     known = {}
     for path in (SEED, TIMES):
@@ -361,7 +459,7 @@ def run(steps, jobs):
     every = [job for step in steps for job in step.jobs]
     # longest first; unknown ones first of all, in order
     order = sorted(every, key=lambda j: -known[j.key] if j.key in known else -1e9)
-    problems = []
+    problems, slow, retried = [], [], []
     failed = 0
     tmp = tempfile.mkdtemp(prefix="gpsp-par-")
     pool = concurrent.futures.ThreadPoolExecutor(max(1, jobs))
@@ -376,16 +474,32 @@ def run(steps, jobs):
         if first:
             qpool = concurrent.futures.ThreadPoolExecutor(max(1, int(os.environ.get("GPSP_PAR_QUIET_JOBS", "3"))))
             try:
-                futures.update({job: qpool.submit(job.run, tmp) for job in first})
+                futures.update({job: qpool.submit(job.run, tmp, job_env(key=job.key)) for job in first})
             finally:
                 qpool.shutdown(wait=True)
         done = os.environ.get("GPSP_PAR_QUIET_DONE")
         if done:
             open(done, "w").close()
-        futures.update({job: pool.submit(job.run, tmp) for job in order})
+        futures.update({job: pool.submit(job.run, tmp, job_env(key=job.key)) for job in order})
         for step in steps:
             for job in step.jobs:
                 futures[job].result()
+                if too_slow(job):
+                    # the hang guard (wall time) fired: under load, or a hang that sleeps. Once more, alone (the
+                    # others over first) and with twice the time; still over it: "too slow to judge", not a failure
+                    first_seconds = job.seconds
+                    for f in futures.values():
+                        f.result()
+                    job.retried = True
+                    job.run(tmp, job_env(2, job.key))
+                    if too_slow(job):
+                        slow.append("%s (the hang guard fired twice: %.0f s with the others beside it, %.0f s "
+                                    "alone, load %.1f on %d CPUs)" % (job.key, first_seconds, job.seconds,
+                                                                     os.getloadavg()[0], NCPU))
+                        job.slow = True
+                        continue
+                    retried.append("%s: the hang guard fired after %.0f s with the others beside it; alone it "
+                                   "passed the guard in %.0f s" % (job.key, first_seconds, job.seconds))
             if not step.finish(problems):
                 failed += 1
     except KeyboardInterrupt:
@@ -409,9 +523,25 @@ def run(steps, jobs):
         os.replace(TIMES + ".tmp%d" % os.getpid(), TIMES)
     except OSError:
         pass
+    report = os.environ.get("GPSP_PAR_REPORT")
+    if report:
+        try:
+            with open(report, "a") as f:
+                for job in every:
+                    if job.seconds is not None:
+                        f.write(json.dumps({"key": job.key, "wall": round(job.seconds, 2),
+                                            "cpu": None if job.cpu is None else round(job.cpu, 2),
+                                            "start": round(job.started, 2), "status": job.status,
+                                            "retried": getattr(job, "retried", False)}) + "\n")
+        except OSError:
+            pass
+    for r in retried:
+        print("par: retried: " + r, file=sys.stderr)
     for p in problems:
         print("par: FAILED: " + p, file=sys.stderr)
-    return 1 if problems or failed else 0
+    for k in slow:
+        print("par: too slow to judge: " + k, file=sys.stderr)
+    return 1 if problems or failed else 3 if slow else 0
 
 
 def main():

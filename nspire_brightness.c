@@ -13,6 +13,7 @@
 #include "nspire_hw.h"
 #include "nspire_frontend.h"
 #include "nspire_brightness.h"
+#include "nspire_link.h"
 
 #include <os.h>
 #include <stdio.h>
@@ -27,6 +28,11 @@ static int have_backlight;   /* the register was read and looks right */
 static u32 backlight_reg;    /* HW_BACKLIGHT (CX II) or HW_CX_BACKLIGHT */
 static u32 os_value;         /* the calculator's own */
 static int changed;          /* gpSP wrote the backlight */
+
+u32 nspire_brightness_from_ten(u32 old_level)
+{
+  return old_level % 11 * 2;
+}
 
 u32 nspire_brightness_value(u32 level)
 {
@@ -125,6 +131,41 @@ void nspire_brightness_step(int delta)
   nspire_brightness = (u32)level;
   nspire_brightness_apply();
   nspire_osd_message("Brightness %d/%d", (int)level, BRIGHTNESS_LEVELS);
+}
+
+/* (2026-12-04, later) The brightness went up and down with a Switch Pro plugged in. Two things can do
+ * that: the OS's own power handling writing the backlight while it has time (a USB device in: gpSP gives the OS
+ * its ticks, and the OS sees no key of gpSP's), or the battery sagging under what a charging controller draws
+ * through a hub with no power of its own (the register then never changes). So, WATCH_MS apart, with a level of
+ * gpSP's set: a register that no longer holds gpSP's value is put back, counted, and said in the link log
+ * (WATCH_SAID times). A log with the screen pulsing and no such line is the power. */
+#define WATCH_MS   250
+#define WATCH_SAID 6
+static u32 watch_at, watch_changes;
+
+void nspire_brightness_watch(void)
+{
+  u32 now = nspire_ticks(), want, has;
+
+  if (!have_backlight || !changed || !nspire_brightness)
+    return;
+  if (now - watch_at < (u32)WATCH_MS * (NSPIRE_TICK_HZ / 1000))
+    return;
+  watch_at = now;
+  want = value_for(nspire_brightness);
+  has = HW_READ(backlight_reg);
+  if (has == want)
+    return;
+  HW_WRITE(backlight_reg, want);
+  if (watch_changes++ < WATCH_SAID)
+    nspire_link_log("brightness: the backlight register read %u, not gpSP's %u (level %u/%u): something else wrote it "
+                    "(the OS's power handling); put back (%lu so far)", (unsigned)has, (unsigned)want,
+                    (unsigned)nspire_brightness, BRIGHTNESS_LEVELS, (unsigned long)watch_changes);
+}
+
+u32 nspire_brightness_watch_changes(void)
+{
+  return watch_changes;
 }
 
 void nspire_brightness_report(char *text, u32 size)

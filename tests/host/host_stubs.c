@@ -445,6 +445,8 @@ int unit_reenum_to_zero;   /* the cycle ends at tick 0 (SEAM-13) */
 /* (weak: frontend_tests links the real nspire_usbcycle.c too) */
 __attribute__((weak)) int nspire_usb_phy_asleep(void) { return 0; }
 __attribute__((weak)) int nspire_usb_phy_wake(void) { return 0; }
+__attribute__((weak)) int nspire_usb_port_resume(void) { return -1; }
+__attribute__((weak)) int nspire_os_cx2(void) { return 1; }
 int nspire_usb_reenumerate(int attempt)
 {
   (void)attempt;

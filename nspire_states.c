@@ -12,6 +12,7 @@
 #include "nspire.h"
 #include "nspire_audio.h"
 #include "nspire_drive.h"
+#include "nspire_usbquiet.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -162,6 +163,7 @@ enum { T_COPY, T_PACK, T_PICTURE, T_WRITE, T_REPLACE, T_READ = 0, T_UNPACK, T_AP
 struct timing
 {
   char what;     /* 's' save, 'l' load */
+  char routine;  /* (r19-usb-quit) the start's resume or the quit's save (states_timing_routine) */
   int slot;
   long bytes;
   u32 parts[T_PARTS], total;
@@ -173,11 +175,23 @@ static struct timing timings[TIMINGS];
 static int timing_count;
 static u32 timing_mark;
 
+/* (r19-usb-quit) The quit writes the file only when it says something the
+ * marker's steps don't ("state saved 629", the start's "ROM loaded",
+ * "state loaded"): a failure, a wait or a drop (timing_notable), a save or
+ * load that took 1 s or more, any but the start's resume and the quit's
+ * own save (states_timing_routine: the player's, an autosave), or a device
+ * on the USB port in the run. A plain run's (resumed, played, saved at the
+ * quit) was ~0.19 s of a CX's quit (492b4be: "state times written 214"). */
+int states_timing_routine;
+static int timing_notable;
+
 static struct timing *timing_start(char what, int slot)
 {
   struct timing *t = &timings[timing_count++ % TIMINGS];
   memset(t, 0, sizeof(*t));
   t->what = what;
+  t->routine = (char)(states_timing_routine != 0);
+  states_timing_routine = 0;
   t->slot = slot;
   timing_mark = nspire_ticks();
   return t;
@@ -244,6 +258,22 @@ void states_menu_note(const char *what, u32 ticks)
 static int memory_look_count;          /* (save17:the memory looks, below) */
 static void memory_looks_write(FILE *f);
 
+int nspire_usbpad_port_used(void) __attribute__((weak));
+
+static int timings_notable(void)
+{
+  int i;
+
+  if (!timing_count && !note_count && !menu_timing_count && !memory_look_count)
+    return 0;
+  if (timing_notable || !nspire_usbpad_port_used || nspire_usbpad_port_used())
+    return 1;
+  for (i = timing_count > TIMINGS ? timing_count - TIMINGS : 0; i < timing_count; i++)
+    if (!timings[i % TIMINGS].routine || timings[i % TIMINGS].total >= NSPIRE_TICK_HZ)
+      return 1;
+  return 0;
+}
+
 void states_timing_flush(void)
 {
   static const char *const save_parts[] = { "copy", "pack", "picture", "write", "replace" };
@@ -252,7 +282,7 @@ void states_timing_flush(void)
   FILE *f;
   int i, j, first;
 
-  if (!timing_count && !note_count && !menu_timing_count && !memory_look_count)
+  if (!timings_notable())
     return;
   /* a new file each time: appending has garbled files on the calculator */
   nspire_save_file(path, sizeof(path), "gpsp_states_time.txt.tns");
@@ -2400,6 +2430,7 @@ static void failure_log(const char *what, int slot)
 {
   static const char *const why[] = { "none", "memory", "storage full", "file call", "damaged", "USB drive", "other",
                                      "not a state it reads" };
+  timing_notable = 1;
   if (!nspire_link_log)
     return;
   nspire_link_log("states: %s slot %d failed: %s, at %s; errno %d; needs %lu bytes; %s %ld; kept buffers: %s",
@@ -2421,6 +2452,7 @@ void states_log_buffers(void)
     return;
   }
   states_memory_look("saves' memory NOT kept", 1);
+  timing_notable = 1;
   if (nspire_link_log)
   {
     char why[80];
@@ -3058,6 +3090,7 @@ static int save_done(void)
     sj.t->learned_ms = &nspire_save_call_ms ? nspire_save_call_ms : 0;
   }
   sj.step = SJ_IDLE;
+  nspire_usb_quiet_act_done();   /* (r19-quiet: its wait, if any, over) */
   if (sj.in_game)
   {
     /* (for states_save_result, whoever finished it; r19-fix: in their order) */
@@ -3158,6 +3191,19 @@ static void timing_os(struct timing *t, int part)
 /* The input packed a step (CX II: ~1-3 ms of the 30-65 a state takes) */
 #define SJ_PACK_BYTES 16384
 
+/* (r19-quiet) a save the player asked for: this one, or one waiting behind it (an autosave in front of it
+ * keeps it waiting: both then wait as the player's act does, QUIET_ACT_MAX_MS at the most) */
+static int save_is_players(void)
+{
+  int i;
+  if (!sj.tag)
+    return 1;
+  for (i = 0; i < sj_queued; i++)
+    if (!sj_queue[i].tag)
+      return 1;
+  return 0;
+}
+
 int states_save_step(int in_game)
 {
   int began, i;
@@ -3165,6 +3211,24 @@ int states_save_step(int in_game)
 
   if (!sj.step && sj_queued && !save_start_next())
     return STATES_SAVE_FAILED;
+  /* (r19-quiet) the file's parts (and a drive's put) only while the USB tree is quiet (nspire_usbquiet.h): the
+   * state is taken and packed already, in memory; an autosave waits, the player's save QUIET_ACT_MAX_MS at the
+   * most (a word on the message line), the menus' at once here (waiting in place, the band says so) */
+  if (states_save_next_is_file() && !nspire_usb_quiet_for_writes())
+  {
+    if (!in_game)
+      (void)nspire_usb_quiet_wait(sj.tag ? "an autosave" : "a save state", states_serve_os);
+    else if (!save_is_players())
+    {
+      nspire_usb_quiet_held(QW_AUTOSAVE);
+      return STATES_SAVE_BUSY;
+    }
+    else if (!nspire_usb_quiet_act("a save state", 1))
+    {
+      nspire_usb_quiet_held(QW_STATE);
+      return STATES_SAVE_BUSY;
+    }
+  }
   timing_mark = nspire_ticks();
   failing = STATES_SAVING;
   switch (sj.step)
@@ -3308,6 +3372,7 @@ int states_save_step(int in_game)
       if (kb.lent && (in_game || !nspire_backup_finish))
         return STATES_SAVE_BUSY;
     }
+    timing_notable = 1;
     states_timing_note("save slot %d waited %u frames for the game's save to give the buffers back", sj.slot + 1,
                        sj.waited);
     if (save_take(!in_game))
@@ -3345,6 +3410,7 @@ int states_save_step(int in_game)
 /* (r19-fix) a save not taken yet let go: nothing written, nothing said (its timing line says why) */
 static void save_drop(void)
 {
+  timing_notable = 1;
   states_timing_note("save slot %d dropped: the game stopped before its state was taken", sj.slot + 1);
   give_back(sj.raw, sj.raw_kept);
   give_back(sj.file, sj.file_kept);
@@ -3359,7 +3425,10 @@ void states_save_before_change(int how)
   if (how == STATES_CHANGE_BROKEN)
   {
     for (i = 0; i < sj_queued; i++)
+    {
+      timing_notable = 1;
       states_timing_note("save slot %d dropped: the game stopped before its state was taken", sj_queue[i].slot + 1);
+    }
     sj_queued = 0;
     if (sj.step == SJ_TAKE || sj.step == SJ_WAIT)
       save_drop();

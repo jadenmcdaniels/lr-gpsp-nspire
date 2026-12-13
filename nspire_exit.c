@@ -32,6 +32,7 @@
 #include "nspire_os.h"
 #include "nspire_padlog.h"
 #include "nspire_paths.h"
+#include "nspire_usbquiet.h"
 #include "nspire_ui.h"
 #include "nspire_frontend.h"
 
@@ -64,11 +65,16 @@ static u32 ticks_ms(u32 ticks)
  * steps then went into the exit's: after a switch the quit's "quit chosen"
  * carried the minutes since it, and after ~6 switches the 32 slots were
  * full and the real quit's steps were dropped. */
+void host_hw_exit_began(void) __attribute__((weak));   /* (the PC's file call counts) */
+
 void nspire_exit_begin(void)
 {
   if (exiting)
     return;
   exiting = 1;
+  nspire_usb_quiet_exit();   /* (r19-quiet: from here everything is written as before; its marker removed) */
+  if (host_hw_exit_began)
+    host_hw_exit_began();
   exit_began = step_mark = nspire_ticks();
   step_count = 0;
   step_sleeps = nspire_os_sleeps();
@@ -136,23 +142,102 @@ static unsigned trail_n;
 static const char *trail_now = "";   /* the step under way (the last line written) */
 static char trail_last[640];          /* the last run's last line, "" when it ended */
 static int trail_off;                 /* the hand-back removed the file: no more lines */
+/* (r19-usb-quit) A quiet run's exit (nothing on the USB port in the run, no
+ * link, no trail left by the last run: trail_quiet) writes its first line
+ * alone and keeps the rest here: an appended line is ~26 ms on a CX, the
+ * whole trail ~0.65 s of its quit (492b4be, 25 lines). A step that took
+ * longer than EXIT_TRAIL_SLOW_MS (seen when the next line comes) or a USB
+ * shutdown timed out makes it a written one from there on: every kept line
+ * goes out at once, then each line as it comes. A freeze inside a quiet
+ * run's exit leaves the first line: the next run knows the exit never
+ * reached the hand-back, not at which step. */
+#define EXIT_TRAIL_SLOW_MS 1000
+#define EXIT_TRAIL_KEEP    48
+static int trail_mode;                /* 0 not decided, 1 written, 2 kept in memory */
+static int trail_file;                /* a line went to the file this exit */
+static u32 trail_prev_ms;             /* the exit's time at the line before */
+static struct { const char *what; u32 ms; unsigned n; } trail_kept[EXIT_TRAIL_KEEP];
+static unsigned trail_kept_n;
 
-void nspire_exit_trail(const char *what)
+int nspire_usbpad_port_used(void) __attribute__((weak));
+
+/* Nothing on the USB port all run (the pad glue's word; without it: not known, written) and the last exit ended. */
+static int trail_quiet(void)
+{
+  return nspire_usbpad_port_used && !nspire_usbpad_port_used() && !trail_last[0];
+}
+
+static void trail_line(unsigned n, u32 ms, const char *what)
 {
   char path[600];
   FILE *f;
 
+  nspire_save_file(path, sizeof(path), EXIT_TRAIL_FILE);
+  f = fopen(path, trail_file ? "a" : "w");   /* (this exit's first line starts the file anew) */
+  if (!f)
+    return;
+  trail_file = 1;
+  fprintf(f, "exit step %u at %lu ms: %s\n", n, (unsigned long)ms, what);
+  fclose(f);
+}
+
+/* The kept lines to the file (a quiet run's exit turned written) */
+static void trail_write_kept(const char *why)
+{
+  char path[600];
+  FILE *f;
+  unsigned i;
+
+  trail_mode = 1;
+  if (!trail_kept_n)
+    return;
+  nspire_save_file(path, sizeof(path), EXIT_TRAIL_FILE);
+  f = fopen(path, trail_file ? "a" : "w");
+  if (!f)
+    return;
+  trail_file = 1;
+  fprintf(f, "(the lines below were kept in memory until here: %s)\n", why);
+  for (i = 0; i < trail_kept_n; i++)
+    fprintf(f, "exit step %u at %lu ms: %s\n", trail_kept[i].n, (unsigned long)trail_kept[i].ms,
+            trail_kept[i].what ? trail_kept[i].what : "");
+  fclose(f);
+  trail_kept_n = 0;
+}
+
+void nspire_exit_trail(const char *what)
+{
+  u32 ms;
+
   trail_now = what ? what : "";
   if (trail_off)
     return;
-  nspire_save_file(path, sizeof(path), EXIT_TRAIL_FILE);
-  f = fopen(path, trail_n ? "a" : "w");   /* (this exit's first line starts the file anew) */
-  if (!f)
-    return;
+  ms = exiting ? ticks_ms(nspire_ticks() - exit_began) : 0;
+  if (!trail_mode)
+    trail_mode = trail_quiet() ? 2 : 1;
+  if (trail_mode == 2 && trail_n && ms - trail_prev_ms >= EXIT_TRAIL_SLOW_MS)
+    trail_write_kept("a step took longer than 1 s");
   trail_n++;
-  fprintf(f, "exit step %u at %lu ms: %s\n", trail_n,
-          (unsigned long)(exiting ? ticks_ms(nspire_ticks() - exit_began) : 0), trail_now);
-  fclose(f);
+  trail_prev_ms = ms;
+  if (trail_mode == 2 && trail_n == 1)
+  {
+    char first[720];
+    snprintf(first, sizeof(first), "%s (a quiet run: the next lines kept in memory, written from a step slower than "
+             "1 s on)", trail_now);
+    trail_line(trail_n, ms, first);
+    return;
+  }
+  if (trail_mode == 2)
+  {
+    if (trail_kept_n < EXIT_TRAIL_KEEP)
+    {
+      trail_kept[trail_kept_n].what = trail_now;
+      trail_kept[trail_kept_n].ms = ms;
+      trail_kept[trail_kept_n].n = trail_n;
+      trail_kept_n++;
+    }
+    return;
+  }
+  trail_line(trail_n, ms, trail_now);
 }
 
 static void trail_remove(void)
@@ -162,8 +247,8 @@ static void trail_remove(void)
   if (trail_off)
     return;
   trail_off = 1;
-  if (!trail_n)
-    return;
+  if (!trail_file)
+    return;   /* (a quiet run's trail never left memory: nothing to remove) */
   nspire_save_file(path, sizeof(path), EXIT_TRAIL_FILE);
   remove(path);
 }
@@ -244,8 +329,12 @@ void nspire_exit_usb_begin(void)
   nspire_os_sleep_guard = usb_sleep_guard;
   rate = nspire_os_backstop_arm(EXIT_BACKSTOP_MS);
   nspire_padlog_exit_mark(PL_EXIT_USB_BEGIN, rate);
-  nspire_link_log("exit: the USB shutdowns begin (%u ms for all of them; the watchdog backstop %s, %lu counts a ms)",
-                  EXIT_USB_MS, rate ? "armed for 12 s" : "not armed: it doesn't count", (unsigned long)rate);
+  /* (r19-usb-quit) not in a quiet run's log that has nothing else: the line
+   * would start it (its rotation and write at the exit, nspire_link.c
+   * exit_log_wanted); the marker's steps have the shutdowns */
+  if (trail_mode != 2 || nspire_link_log_started())
+    nspire_link_log("exit: the USB shutdowns begin (%u ms for all of them; the watchdog backstop %s, %lu counts a ms)",
+                    EXIT_USB_MS, rate ? "armed for 12 s" : "not armed: it doesn't count", (unsigned long)rate);
 }
 
 unsigned nspire_exit_usb_left_ms(void)
@@ -266,8 +355,9 @@ void nspire_exit_usb_end(void)
   nspire_os_sleep_guard = NULL;
   nspire_os_backstop_disarm();
   nspire_padlog_exit_mark(PL_EXIT_USB_DONE, ticks_ms(nspire_ticks() - usb_began));
-  nspire_link_log("exit: the USB shutdowns done in %lu ms; the watchdog backstop off",
-                  (unsigned long)ticks_ms(nspire_ticks() - usb_began));
+  if (trail_mode != 2 || nspire_link_log_started())   /* (as the line at their start) */
+    nspire_link_log("exit: the USB shutdowns done in %lu ms; the watchdog backstop off",
+                    (unsigned long)ticks_ms(nspire_ticks() - usb_began));
 }
 
 /* The plain message, over whatever gpSP's screen shows (the LCD is still
@@ -311,6 +401,8 @@ void nspire_exit_usb_timed_out(const char *step)
     return;
   usb_failed = 1;
   nspire_os_sleep_guard = NULL;   /* (its own sleeps below are no step's) */
+  if (trail_mode == 2)
+    trail_write_kept("a USB shutdown timed out");
   {
     static char line[300];
     snprintf(line, sizeof(line), "timed out at %s: the restart", step);

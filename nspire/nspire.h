@@ -101,6 +101,7 @@ u32 nspire_rtc_seconds(void);
 extern volatile const u32 *nspire_raw_timer;
 u32 nspire_raw_timer_us(u32 counts);
 void nspire_wait_until(u32 tick);
+extern void (*nspire_wait_poll)(void);   /* (2026-12-12) about once a ms in nspire_wait_until's wait */
 
 /* Coherent LCD framebuffer before triple-buffer swap (range vs full D-cache clean). */
 void nspire_lcd_fb_cache_clean_for_display(void);

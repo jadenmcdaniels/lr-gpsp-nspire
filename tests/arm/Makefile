@@ -228,28 +228,30 @@ $(BUILD)/printf_test_ref: $(BUILD)/printf_test.o $(BUILD)/newlib_shim.o
 	arm-none-eabi-gcc $(ARCH) -specs=rdimon.specs $^ -o $@
 
 # ---- The core ----
+# SHARE (builds.mk: objshare.sh): an object the check builds make the same as preprocessed is compiled once
+SHARE ?=
 
 $(BUILD)/core_%.o: $(CORE)/%.c | $(BUILD)
-	arm-none-eabi-gcc $(CORE_FLAGS) -std=gnu99 -c $< -o $@
+	$(SHARE) arm-none-eabi-gcc $(CORE_FLAGS) -std=gnu99 -c $< -o $@
 $(BUILD)/core_cpu.o: $(CORE)/cpu.cc | $(BUILD)
-	arm-none-eabi-g++ $(CORE_FLAGS) -std=gnu++11 -fno-exceptions -fno-rtti -c $< -o $@
+	$(SHARE) arm-none-eabi-g++ $(CORE_FLAGS) -std=gnu++11 -fno-exceptions -fno-rtti -c $< -o $@
 define comm_rule
 $(BUILD)/comm_$(notdir $(1)).o: $(COMM)/$(1).c | $(BUILD)
-	arm-none-eabi-gcc $$(CORE_FLAGS) -std=gnu99 -c $$< -o $$@
+	$(SHARE) arm-none-eabi-gcc $$(CORE_FLAGS) -std=gnu99 -c $$< -o $$@
 endef
 $(foreach f,$(COMM_C),$(eval $(call comm_rule,$(f))))
 $(BUILD)/front_%.o: $(ROOT)/%.c | $(BUILD)
-	arm-none-eabi-gcc $(CORE_FLAGS) -std=gnu99 -c $< -o $@
+	$(SHARE) arm-none-eabi-gcc $(CORE_FLAGS) -std=gnu99 -c $< -o $@
 # speed10's nspire_reuse.c and nspire_pictures.c are the frontend's on the
 # calculator (no LTO, -O2: the game's data stays where it was): the same here.
 $(BUILD)/front_nspire_reuse.o: $(ROOT)/nspire_reuse.c | $(BUILD)
-	arm-none-eabi-gcc $(subst -O3,-O2,$(filter-out -flto -ffat-lto-objects,$(CORE_FLAGS))) -ffunction-sections -std=gnu99 -c $< -o $@
+	$(SHARE) arm-none-eabi-gcc $(subst -O3,-O2,$(filter-out -flto -ffat-lto-objects,$(CORE_FLAGS))) -ffunction-sections -std=gnu99 -c $< -o $@
 $(BUILD)/front_nspire_pictures.o: $(ROOT)/nspire_pictures.c | $(BUILD)
-	arm-none-eabi-gcc $(subst -O3,-O2,$(filter-out -flto -ffat-lto-objects,$(CORE_FLAGS))) -ffunction-sections -std=gnu99 -c $< -o $@
+	$(SHARE) arm-none-eabi-gcc $(subst -O3,-O2,$(filter-out -flto -ffat-lto-objects,$(CORE_FLAGS))) -ffunction-sections -std=gnu99 -c $< -o $@
 $(BUILD)/core_stubs.o: core_stubs.c | $(BUILD)
-	arm-none-eabi-gcc $(CORE_FLAGS) -std=gnu99 -c $< -o $@
+	$(SHARE) arm-none-eabi-gcc $(CORE_FLAGS) -std=gnu99 -c $< -o $@
 $(BUILD)/link_stubs.o: link_stubs.c | $(BUILD)
-	arm-none-eabi-gcc $(CORE_FLAGS) -std=gnu99 -c $< -o $@
+	$(SHARE) arm-none-eabi-gcc $(CORE_FLAGS) -std=gnu99 -c $< -o $@
 $(BUILD)/bios_data.o: $(CORE)/bios_data.S | $(BUILD)
 	arm-none-eabi-gcc $(ARCH) -I$(CORE) -c $< -o $@
 $(BUILD)/arm_stub.o: $(CORE)/arm/arm_stub.S | $(BUILD)
@@ -258,21 +260,21 @@ $(BUILD)/scanline_fill16.o: $(ROOT)/nspire/scanline_fill16.S | $(BUILD)
 	arm-none-eabi-gcc $(ARCH) -c $< -o $@
 # video.cc's update_scanline renamed as in the calculator's Makefile.
 $(BUILD)/video_cc_renderer.o: $(CORE)/video.cc | $(BUILD)
-	arm-none-eabi-g++ $(CORE_FLAGS) $(VIDEO_OPT) -std=gnu++11 -fno-exceptions -fno-rtti \
+	$(SHARE) arm-none-eabi-g++ $(CORE_FLAGS) $(VIDEO_OPT) -std=gnu++11 -fno-exceptions -fno-rtti \
 	-Dupdate_scanline=video_cc_update_scanline -c $< -o $@
 
 $(BUILD)/dynarec_test.o: dynarec_test.c | $(BUILD)
-	arm-none-eabi-gcc $(CORE_FLAGS) -std=gnu99 -c $< -o $@
+	$(SHARE) arm-none-eabi-gcc $(CORE_FLAGS) -std=gnu99 -c $< -o $@
 $(BUILD)/replay.o: replay.c | $(BUILD)
-	arm-none-eabi-gcc $(CORE_FLAGS) -std=gnu99 -c $< -o $@
+	$(SHARE) arm-none-eabi-gcc $(CORE_FLAGS) -std=gnu99 -c $< -o $@
 $(BUILD)/badjump_test.o: badjump_test.c | $(BUILD)
-	arm-none-eabi-gcc $(CORE_FLAGS) -std=gnu99 -c $< -o $@
+	$(SHARE) arm-none-eabi-gcc $(CORE_FLAGS) -std=gnu99 -c $< -o $@
 $(BUILD)/rtc_test.o: rtc_test.c | $(BUILD)
-	arm-none-eabi-gcc $(CORE_FLAGS) -std=gnu99 -c $< -o $@
+	$(SHARE) arm-none-eabi-gcc $(CORE_FLAGS) -std=gnu99 -c $< -o $@
 $(BUILD)/perf.o: perf.c | $(BUILD)
-	arm-none-eabi-gcc $(CORE_FLAGS) $(PERF_RS_FLAGS) -std=gnu99 -c $< -o $@
+	$(SHARE) arm-none-eabi-gcc $(CORE_FLAGS) $(PERF_RS_FLAGS) -std=gnu99 -c $< -o $@
 $(BUILD)/perf_stubs.o: perf_stubs.c | $(BUILD)
-	arm-none-eabi-gcc $(CORE_FLAGS) -std=gnu99 -c $< -o $@
+	$(SHARE) arm-none-eabi-gcc $(CORE_FLAGS) -std=gnu99 -c $< -o $@
 
 # KEEP_TRACE builds: dynarec_test's data (reg, IWRAM, the caches) at a fixed
 # address. The RAM cache's code holds those addresses and its hash is
@@ -349,8 +351,18 @@ define perf_link   # output, calculator ELF or -, objects linked first
 endef
 $(BUILD)/layout_anchor.o: layout_anchor.S | $(BUILD)
 	arm-none-eabi-gcc $(ARCH) -c $< -o $@
-$(BUILD)/perf: $(PERF_IN) mirror_layout.py $(wildcard $(CALC_ELF))
+$(BUILD)/perf: $(PERF_IN) mirror_layout.py $(if $(GPSP_ZEHN_READY),,$(wildcard $(CALC_ELF)))
 	$(call perf_link,$@,$(if $(wildcard $(CALC_ELF)),$(CALC_ELF),-))
+# tests/gate.sh makes the calculator build beside this one and says in $GPSP_ZEHN_READY when it is made: a perf
+# that mirrors CALC_ELF links after that (its make clean took the old ELF away; read while it went or was half
+# written, perf linked unmirrored or failed; as a prerequisite seen when make read this file and gone when it
+# looked, "no rule to make" it), everything else is made meanwhile
+ifneq ($(CALC_ELF),-)
+$(BUILD)/perf: | calc-elf-ready
+endif
+.PHONY: calc-elf-ready
+calc-elf-ready:
+	@if [ -n "$$GPSP_ZEHN_READY" ]; then for i in $$(seq 1800); do [ -s "$$GPSP_ZEHN_READY" ] && break; sleep 1; done; fi
 
 # The model with another calculator build's layout (a layout move made in
 # the calculator build: tests/layout_moves.sh), PAD (an object linked first,
